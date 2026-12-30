@@ -1,0 +1,4 @@
+- insert:
+    - id: aivd-desk
+      name: '@local/aivd-desk'
+      config: {}

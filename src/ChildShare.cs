@@ -1,0 +1,230 @@
+﻿using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Windows.Automation;
+namespace AivdDesk;
+
+// This component can only run by opening the app from INSIDE the shared child.
+// Screen and input APIs are used only here, after peer verification and local consent.
+internal sealed partial class ChildShare : Form
+{
+    readonly CancellationTokenSource closing = new();
+    readonly Label notice = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Text = "正在确认本机协作窗口…", ForeColor = Color.White };
+    readonly Button end = new() { Text = "停止共享", Width = 88, FlatStyle = FlatStyle.Flat, Dock = DockStyle.Right, BackColor = PaintKit.Red, ForeColor = Color.White };
+    readonly NamedPipeClientStream channel = new(".", Wire.Name(SystemDesk.Here), PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    readonly Dictionary<string, (Shot shot, long when)> images = new();
+    bool consent; string? lastObservation;
+    LiveTarget? testWindow;
+    readonly bool logLive;
+    void Trace(string state, int? error = null)
+    {
+        if (!logLive) return;
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { time = DateTimeOffset.UtcNow, state, session = SystemDesk.Here, error }));
+    }
+    public ChildShare(bool log = false)
+    {
+        logLive = log;
+        Text = Program.DisplayName; StartPosition = FormStartPosition.Manual; Location = new Point(12, 10); ClientSize = new Size(354, 42); TopMost = true; BackColor = PaintKit.Ink; Font = PaintKit.Font(13); FormBorderStyle = FormBorderStyle.FixedToolWindow;
+        Controls.Add(notice); Controls.Add(end); end.Click += (_, _) => Close(); Shown += async (_, _) => await Loop();
+        FormClosing += (_, _) => { consent = false; closing.Cancel(); channel.Dispose(); testWindow?.Dispose(); };
+    }
+    void Bound()
+    {
+        if (!consent || closing.IsCancellationRequested || SystemDesk.Here == SystemDesk.ConsoleId || !SystemDesk.Active(SystemDesk.Here) || !SystemDesk.Active(SystemDesk.ConsoleId)) throw new IOException("共享连接已失效。");
+        Wire.Verify(channel, SystemDesk.ConsoleId);
+    }
+    async Task Loop()
+    {
+        try
+        {
+            Trace("waitingForHost");
+            await channel.ConnectAsync(15000, closing.Token); Trace("pipeConnected"); Wire.Verify(channel, SystemDesk.ConsoleId);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+            timeout.CancelAfter(5000);
+            var hello = await Wire.Get<Wire.Hello>(channel, timeout.Token);
+            Trace("hostVerified");
+            if (hello.Session != SystemDesk.Here || !SystemDesk.OnDefaultDesktop) throw new IOException("未确认子桌面。");
+            bool shared = DesktopFiles.Shared(hello.Desktop);
+            string help = hello.CheckOnly ? "本机联调：专用输入窗口、自动接管和临时桌面文本验证。画面在本机处理。" :
+                $"DeepSeek 对话 …{hello.Owner}\n当前任务：{hello.Task ?? "本机桌面操作"}\n\n本窗口内的任务可直接操作应用和文件，不再逐步确认。整个子桌面截图、窗口标题和控件会返回 Harness，可能发给模型。";
+            string files = shared ? "两个桌面共用同一份桌面文件。" : "两个桌面目录不同，未启用共用文件。";
+            if (MessageBox.Show(this, $"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n移动鼠标不会暂停。点击、滚动、触摸或按键可接管，在原对话说“继续”恢复。关闭窗口即结束共享。\n\n开启本次协作？", Program.DisplayName, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            using var watcher = shared ? new DesktopFiles() : null;
+            consent = true; Bound(); Trace("shared"); notice.Text = "已共享 · 无需重复打开";
+            // Keep the local stop control available from the child taskbar,
+            // without obscuring the upper-left corner of the desktop.
+            TopMost = false;
+            WindowState = FormWindowState.Minimized;
+            if (hello.CheckOnly)
+            {
+                testWindow = new LiveTarget();
+                testWindow.FormClosed += (_, _) => { if (!closing.IsCancellationRequested) Close(); };
+                testWindow.Show(); await Task.Delay(350, closing.Token);
+            }
+            await Wire.Send(channel, new Wire.Reply("consent", SharedDesktop: shared), closing.Token);
+            while (!closing.Token.IsCancellationRequested)
+            {
+                var r = await Wire.Get<Request>(channel, closing.Token, 32 * 1024); Bound();
+                Wire.Reply answer;
+                try
+                {
+                    if (r.Op == "ping") answer = new(r.Id);
+                    else if (r.Op == "observe")
+                    {
+                        var shot = await Task.Run(() => ReadChild(true)); Bound();
+                        if (testWindow != null) shot = shot with { Target = testWindow.Describe(shot, Area) };
+                        foreach (string k in images.Where(x => Environment.TickCount64 - x.Value.when > 90000).Select(x => x.Key).ToArray()) images.Remove(k);
+                        images.Remove(lastObservation ?? ""); lastObservation = r.Id;
+                        images.Add(r.Id, (shot, Environment.TickCount64));
+                        answer = new(r.Id, Image: shot with { Focus = r.Id });
+                    }
+                    else
+                    {
+                        if (!images.Remove(r.Frame ?? "", out var old) || Environment.TickCount64 - old.when > 90000) throw new InvalidOperationException("画面已过期，请重新查看。");
+                        images.Clear(); r.Validate(old.shot);
+                        var fresh = await Task.Run(() => ReadChild(false)); old.shot.Check(fresh, r); Bound();
+                        await Wire.Send(channel, new Wire.Reply(r.Id, Ready: true), closing.Token);
+                        var decision = await Wire.Get<Request>(channel, closing.Token);
+                        if (decision.Id != r.Id || decision.Op != "commit") throw new InvalidOperationException("用户已接管，取消动作。");
+                        Bound();
+                        if (r.Op == "save_text")
+                        {
+                            if (!shared || !DesktopFiles.Shared(hello.Desktop) || (testWindow != null &&
+                                (r.Text != "本机桌面文件联调" || !System.Text.RegularExpressions.Regex.IsMatch(r.FileName ?? "", @"\Adesk-check-[a-f0-9]{16}\.txt\z"))))
+                                throw new InvalidOperationException("当前不能写入共用桌面。");
+                            DesktopFiles.Create(r.FileName, r.Text);
+                        }
+                        else Deliver(r, old.shot);
+                        answer = new(r.Id);
+                    }
+                }
+                catch (InvalidOperationException ex) { answer = new(r.Id, ex.Message); }
+                await Wire.Send(channel, answer, closing.Token);
+            }
+        }
+        catch (Exception ex) when (!closing.IsCancellationRequested) { Trace(ex.GetType().Name, ex.HResult); notice.Text = "已断开"; if (!consent || ex is not EndOfStreamException) MessageBox.Show(this, "共享已停止。请在 Harness 调用 desk_open，等窗口提示确认共享。\n" + ex.Message, Program.DisplayName); }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (IOException) { }
+        finally { if (!IsDisposed) Close(); }
+    }
+    [DllImport("user32")] static extern nint GetForegroundWindow();
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+    [DllImport("user32")] static extern nint WindowFromPoint(Point point);
+    [DllImport("user32")] static extern nint GetAncestor(nint hwnd, uint flag);
+    [DllImport("user32")] static extern nint OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32")] static extern bool CloseDesktop(nint handle);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(nint h, int kind, System.Text.StringBuilder name, uint size, out uint need);
+    static void RequireDefault()
+    {
+        nint h = OpenInputDesktop(0, false, 1); var name = new System.Text.StringBuilder(256);
+        if (h == 0) throw new InvalidOperationException("Windows 正在显示保护界面。");
+        try { if (!GetUserObjectInformation(h, 2, name, 512, out _) || !name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("请人工处理 Windows 保护界面。"); }
+        finally { CloseDesktop(h); }
+    }
+    static Rectangle Area => Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("没有子桌面显示器。");
+    static (nint window, int pid, string app) Foreground()
+    {
+        RequireDefault(); nint h = GetForegroundWindow();
+        if (h == 0 || GetWindowThreadProcessId(h, out int pid) == 0) throw new InvalidOperationException("请在子桌面选中一个应用。");
+        using var p = Process.GetProcessById(pid);
+        if (p.SessionId != SystemDesk.Here) throw new InvalidOperationException("焦点移出了本次共享。");
+        return (h, pid, p.ProcessName);
+    }
+    static string Identity((nint window, int pid, string app) f) => $"{f.window}:{f.pid}:{Area}";
+    static void Sensitive()
+    {
+        try { if (AutomationElement.FocusedElement?.Current.IsPassword != false) throw new InvalidOperationException("焦点不可读或属于密码框，请人工操作。"); }
+        catch (ElementNotAvailableException) { throw new InvalidOperationException("焦点已变化。"); }
+    }
+    Shot ReadChild(bool describe)
+    {
+        Bound(); var before = Foreground(); Sensitive(); var area = Area;
+        using var image = new Bitmap(area.Width, area.Height);
+        using (var g = Graphics.FromImage(image)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
+        var shot = Shot.Make(image, Identity(before), before.app);
+        if (describe) shot = Describe(shot, before, area);
+        if (Foreground() != before) throw new InvalidOperationException("当前窗口发生变化，请重试。");
+        Sensitive(); return shot;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Mouse { public int X, Y, Data; public uint Flags, Time; public nuint Extra; }
+    [StructLayout(LayoutKind.Sequential)] struct KeyInput { public ushort Vk, Scan; public uint Flags, Time; public nuint Extra; }
+    [StructLayout(LayoutKind.Explicit)] struct Detail { [FieldOffset(0)] public Mouse Mouse; [FieldOffset(0)] public KeyInput Key; }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint Kind; public Detail Detail; }
+    [DllImport("user32")] static extern uint SendInput(uint count, Input[] events, int size);
+    [DllImport("user32")] static extern short GetAsyncKeyState(int key);
+    void Deliver(Request r, Shot frame)
+    {
+        r.Validate(frame); var f = Foreground(); var area = Area;
+        if (testWindow != null)
+        {
+            if (f.window != testWindow.Handle || f.pid != Environment.ProcessId) throw new InvalidOperationException("请在子桌面选中联调窗口。");
+            testWindow.ValidateInput(r, frame, area);
+        }
+        else if (r.Op is "launch" or "switch")
+        {
+            Bound(); Sensitive();
+            if (Identity(Foreground()) != frame.Focus) throw new InvalidOperationException("窗口已变，请重新观察。");
+            if (r.Op == "launch") Launch(r.App!);
+            else SwitchTo(frame.Windows.Single(w => w.Id == r.Window));
+            return;
+        }
+        else if (f.pid == Environment.ProcessId || ProtectedApp(f.app)) throw new InvalidOperationException("该窗口只允许人工操作。");
+        var list = new List<Input>();
+        void MouseEvent(uint flags, int x = 0, int y = 0, int data = 0) => list.Add(new Input { Detail = new Detail { Mouse = new Mouse { X = x, Y = y, Flags = flags, Data = data } } });
+        void KeyEvent(ushort key, ushort scan, uint flags)
+        {
+            list.Add(new Input { Kind = 1, Detail = new Detail { Key = new KeyInput { Vk = key, Scan = scan, Flags = flags } } });
+            list.Add(new Input { Kind = 1, Detail = new Detail { Key = new KeyInput { Vk = key, Scan = scan, Flags = flags | 2 } } });
+        }
+        if (testWindow == null) Sensitive();
+        if (r.Pointer)
+        {
+            int x = (int)((r.X + 0.5) * area.Width / frame.Width), y = (int)((r.Y + 0.5) * area.Height / frame.Height);
+            var at = new Point(x + area.Left, y + area.Top);
+            if (!area.Contains(at) || GetAncestor(WindowFromPoint(at), 2) != f.window) throw new InvalidOperationException("请先由用户选中目标窗口，助手仅操作前台应用。");
+            MouseEvent(0x8001, (int)((x + 0.5) * 65536 / area.Width), (int)((y + 0.5) * 65536 / area.Height));
+            if (r.Op == "drag")
+            {
+                int tx = (int)((r.ToX + 0.5) * area.Width / frame.Width), ty = (int)((r.ToY + 0.5) * area.Height / frame.Height);
+                MouseEvent(2);
+                for (int i = 1; i <= 16; i++)
+                {
+                    int dx = x + (tx - x) * i / 16, dy = y + (ty - y) * i / 16;
+                    var dest = new Point(dx + area.Left, dy + area.Top);
+                    if (!area.Contains(dest) || GetAncestor(WindowFromPoint(dest), 2) != f.window)
+                        throw new InvalidOperationException("拖动路径离开了目标窗口。");
+                    MouseEvent(0x8001, (int)((dx + 0.5) * 65536 / area.Width), (int)((dy + 0.5) * 65536 / area.Height));
+                }
+                MouseEvent(4);
+            }
+            else if (r.Op == "scroll") MouseEvent(0x800, data: r.Steps * 120);
+            else if (r.Button == "middle") { MouseEvent(32); MouseEvent(64); }
+            else if (r.Button == "right") { MouseEvent(8); MouseEvent(16); }
+            else if (r.Op == "click") for (int i = 0; i < (r.Button == "double" ? 2 : 1); i++) { MouseEvent(2); MouseEvent(4); }
+        }
+        else if (r.Op == "type")
+        {
+            foreach (char ch in r.Text!) KeyEvent(0, ch, 4);
+        }
+        else
+        {
+            var combo = r.Key!.Split('+');
+            var modifiers = combo.SkipLast(1).Select(part => part switch
+            {
+                "Ctrl" => Keys.ControlKey, "Shift" => Keys.ShiftKey, "Alt" => Keys.Menu,
+                _ => throw new InvalidOperationException("不支持该修饰键。")
+            }).ToArray();
+            void Modifier(Keys k, uint flags) => list.Add(new Input { Kind = 1, Detail = new Detail { Key = new KeyInput { Vk = (ushort)k, Flags = flags } } });
+            foreach (var m in modifiers) Modifier(m, 0);
+            var key = combo[^1] == "Backspace" ? Keys.Back : Enum.Parse<Keys>(combo[^1]);
+            KeyEvent((ushort)key, 0, key is Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.Delete or Keys.PageUp or Keys.PageDown ? 1u : 0u);
+            foreach (var m in modifiers.Reverse()) Modifier(m, 2);
+        }
+        Bound();
+        if (Identity(Foreground()) != frame.Focus || new[] { 1, 2, 16, 17, 18, 91, 92 }.Any(k => GetAsyncKeyState(k) < 0)) throw new InvalidOperationException("窗口已变化或用户正在操作，请重新观察。");
+        if (SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf<Input>()) != list.Count) throw new InvalidOperationException("Windows 未完整接收输入，请人工核对结果。");
+    }
+}
+
+

@@ -1,0 +1,203 @@
+﻿using System.Text.Json;
+namespace AivdDesk;
+
+internal sealed partial class DeskWindow
+{
+    void OpenDesktop()
+    {
+        if (quitting || pairing || desk != null) return;
+        var old = windows; windows = null; old?.Dispose();
+        childId = -1; connectionFailed = false;
+        try
+        {
+            if (SystemDesk.Here != SystemDesk.ConsoleId || !SystemDesk.OnDefaultDesktop)
+                throw new InvalidOperationException("请在本机 Windows 主桌面启动。");
+            int id = SystemDesk.Child;
+            var state = SystemDesk.State(id);
+            if (id > 0 && state.Error != 0) throw new InvalidOperationException($"子会话 {id}：{state.Describe}。请在原登录用户的桌面重试。");
+            if (id > 0 && state.Active)
+                throw new InvalidOperationException($"本机子会话 {id} 已在其他窗口打开。\r\n可继续使用原窗口，或关闭原窗口后点「重新连接」。");
+            note = "正在连接本机 Windows 子桌面…";
+            var w = new WindowsView(); windows = w;
+            w.Progress += Track;
+            w.Status += text => { if (windows == w) { note = text; UpdateControls(); } };
+            w.Lost += text => { if (windows == w) Failed(text); };
+            w.LoggedOn += n =>
+            {
+                if (windows != w || connectionFailed || quitting) return;
+                childId = n; note = $"本机子会话 {n} 已连接。";
+                if (tag != null && taskOpen) Pair(n); else UpdateControls();
+            };
+            surface.Controls.Add(w); UpdateControls(); w.StartView();
+        }
+        catch (Exception ex) { Failed(Explain(ex)); }
+    }
+    void Failed(string text)
+    {
+        if (quitting) return;
+        connectionFailed = true; childId = -1;
+        ReleaseShare("waiting", text);
+    }
+    Task? listener;
+    async void Pair(int id)
+    {
+        if (quitting || pairing || !taskOpen || tag == null || desk != null || connectionFailed || id != childId) return;
+        var ct = life.Token; pairing = true;
+        note = $"请在窗口内的子桌面双击「{Program.DisplayName}」，确认共享。";
+        UpdateControls();
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromMinutes(liveCheck ? 8 : 5));
+            // The previous cancelled listener may still own the only pipe instance.
+            if (listener != null) await listener.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            ct.ThrowIfCancellationRequested();
+            Track("pairing", id);
+            var pending = SharedChild.Wait(id, liveCheck, tag, goal, deadline.Token);
+            listener = pending;
+            var next = await pending;
+            if (ct.IsCancellationRequested) { next.Dispose(); return; }
+            pairing = false; desk = next; Track("shared", id);
+            StartControl();
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested) ReleaseShare("waiting", Explain(ex));
+        }
+    }
+    void ReleaseShare(string state, string text)
+    {
+        var past = desk; desk = null; pairing = false;
+        Change(state, text); past?.Dispose();
+    }
+    void Change(string state, string text)
+    {
+        var previous = life; life = new(); previous.Cancel(); previous.Dispose();
+        if (state != "agent") stoppedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        gate.Set(state); note = text;
+        WatchInput(state == "agent");
+        if (!quitting && !connectionFailed) windows?.Protect(state == "agent");
+        UpdateControls();
+    }
+    void Halt() { if (!quitting) Close(); }
+    bool probing;
+    async Task CheckPeer()
+    {
+        if (desk is not { } peer || busy || probing || quitting) return;
+        probing = true;
+        var ct = life.Token;
+        try { await peer.Ping(ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { if (desk == peer && !quitting) ReleaseShare("waiting", Explain(ex)); }
+        finally { probing = false; }
+    }
+    void CheckTime()
+    {
+        if (gate.State == "agent" && Environment.TickCount64 >= expiry) Change("paused", "授权已到期，已暂停共享。");
+    }
+    static string Explain(Exception ex) => ex switch
+    {
+        OperationCanceledException => "请求已取消或连接超时。",
+        EndOfStreamException => "子桌面端已停止共享。",
+        UnauthorizedAccessException => "当前用户无法连接，请检查本机程序权限。",
+        _ => ex.Message.Length < 210 ? ex.Message : "连接异常，请重试。"
+    };
+    object Status() => new
+    {
+        state = gate.State,
+        source = childId > 0 ? $"Windows  ·  子会话 {childId}" : null,
+        connection = connectionFailed ? "failed" : childId > 0 ? "connected" : "connecting",
+        actions = desk?.Actions ?? [],
+        pairing, taskOpen, desktopFiles = desk?.FilesStatus,
+        task = goal, continuous = gate.State == "agent", step = sentCount,
+        live = liveCheck ? new { milestones, failed = connectionFailed, detail = note } : null,
+        next = gate.State switch
+        {
+            "agent" => "请调用 desk_observe。每次操作后重新观察。",
+            "human" => taskOpen ? "等待本人说继续。" : "已交还用户。下一项任务使用 desk_open。",
+            "paused" => note + " 等待本人在原对话说“继续”后调用 desk_resume。不要截图或重复操作。",
+            _ when !taskOpen => "任务已结束。下一项任务使用 desk_open。",
+            _ => note
+        }
+    };
+    async Task<object> Execute(Request r)
+    {
+        CheckTime();
+        if (r.Op == "open") { BeginTask(r); return Status(); }
+        if (r.Op == "resume") { Resume(false,r); return Status(); }
+        if (r.Op == "status") return Status();
+        if (r.Op == "wait") return await WaitForControl();
+        if (r.Op == "finish") { FinishTask(); return Status(); }
+        if (r.Op == "stop") return new { state = "closed" };
+        if (r.Op == "pause") { if (desk != null && gate.State == "agent") Change("paused", "对话已暂停共享。你可直接操作。"); return Status(); }
+        gate.RequireAgent();
+        if (busy || desk == null) throw new InvalidOperationException("正在处理其他操作。");
+        var d = desk; var ct = life.Token; busy = true; UpdateControls();
+        try
+        {
+            if (r.Op == "observe")
+            {
+                var s = await d.Observe(ct);
+                ct.ThrowIfCancellationRequested(); return Frame(d, s, false);
+            }
+            if (!d.Actions.Contains(r.Op)) throw new InvalidOperationException("不支持此操作。");
+            if (r.Op == "zoom")
+            {
+                var original = gate.Current(r);
+                return new { png = original.Crop(r), r.Width, r.Height, r.Frame, origin = new { r.X, r.Y }, next = "局部坐标需加上 origin 才是原图坐标。" };
+            }
+            var seen = gate.Consume(r);
+            ct.ThrowIfCancellationRequested(); CheckTime(); gate.RequireAgent();
+            await d.Act(r, seen, ct, CheckTime);
+            sentCount++;
+            if (ct.IsCancellationRequested)
+                return new { sent = true, verified = false, state = gate.State, createdFile = r.Op == "save_text" ? r.FileName : null, next = "已交还控制，最后一个动作此前已发出。请勿重发。" };
+            RefreshIdle();
+            note = $"DeepSeek · 第 {sentCount} 步  /  {seen.App}  /  正在核对结果";
+            UpdateControls();
+            return await AfterStep(d,r,ct);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            if (!ct.IsCancellationRequested) ReleaseShare("waiting", Explain(ex));
+            throw;
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (!ct.IsCancellationRequested) note = Explain(ex);
+            throw;
+        }
+        finally { busy = false; UpdateControls(); }
+    }
+    async Task Pump()
+    {
+        try
+        {
+            while (!quitting)
+            {
+                string? line = await Task.Run(Console.ReadLine);
+                if (line == null || line.Length > 24000) break;
+                var r = JsonSerializer.Deserialize<Request>(line, Program.Json);
+                if (r == null || string.IsNullOrWhiteSpace(r.Id)) break;
+                _ = Answer(r);
+            }
+        }
+        catch (Exception) { }
+        finally { if (!quitting) Halt(); }
+    }
+    async Task Answer(Request r)
+    {
+        try
+        {
+            object reply;
+            try { reply = new { id = r.Id, ok = true, result = await Execute(r) }; }
+            catch (Exception ex) { reply = new { id = r.Id, ok = false, error = Explain(ex) }; }
+            if (quitting) return;
+            var encoded = JsonSerializer.Serialize(reply, Program.Json);
+            await Task.Run(() => Console.WriteLine(encoded));
+            if (r.Op == "stop") Halt();
+        }
+        catch (Exception) { if (!quitting) Halt(); }
+    }
+}
+

@@ -1,0 +1,31 @@
+{
+  "name": "@local/aivd-desk",
+  "displayName": "屏幕面前可爱的你记得开心一点",
+  "version": "0.6.4",
+  "type": "module",
+  "private": true,
+  "description": "屏幕面前可爱的你记得开心一点 · DeepSeek Harness 本机虚拟桌面插件",
+  "exports": {
+    ".": "./index.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "app",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale",
+    "docs",
+    "README.md",
+    "tests"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
