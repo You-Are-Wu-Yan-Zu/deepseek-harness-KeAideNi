@@ -13,7 +13,7 @@ test('Only the local Windows desktop can be requested; no input before authoriza
     effect(f){deferred.push(f())},attachments:{saveImage(){throw Error('Unexpected capture')}}})
   t.after(()=>deferred.reverse().forEach(f=>f()))
   const call=(name,args={},who=owner)=>tools.get('desk_'+name).execute(args,who)
-  assert.equal(tools.size,18)
+  assert.equal(tools.size,22)
   assert.equal((await call('status')).state,'closed')
   await assert.rejects(call('open',{},{}),/对话/)
   await assert.rejects(call('open',{server:'other'}),/未知参数/)

@@ -5,13 +5,23 @@ internal sealed partial class DeskWindow
     // Use the actual window hierarchy, but never run the connection startup.
     public static void VerifyWindows()
     {
+        var fullHD = new Rectangle(0, 0, 1920, 1080);
+        var previous = new Rectangle(0, 0, 1440, 900);
+        if (!DesktopLayout.Stale(fullHD, fullHD, previous) ||
+            !DesktopLayout.Stale(previous, previous, fullHD) ||
+            DesktopLayout.Stale(fullHD, fullHD, fullHD) ||
+            DesktopLayout.Stale(fullHD, previous, previous) ||
+            DesktopLayout.Stale(fullHD, fullHD, new Rectangle(30, 10, 1440, 900)) ||
+            DesktopLayout.Stale(fullHD, fullHD, new Rectangle(0, 0, 1152, 648)) ||
+            (SystemDesk.Here == SystemDesk.ConsoleId && DesktopLayout.Fit() != DesktopLayout.Result.Outside))
+            throw new Exception("Wallpaper resolution or console exclusion failed");
         using var form = new DeskWindow(null) { Opacity = 0, ShowInTaskbar = false };
         form.Show();
         var view = new WindowsView();
         form.windows = view;
         form.surface.Controls.Add(view);
         form.UpdateControls();
-        view.Prepare();
+        view.Prepare(new ViewOptions(1920,1080,false));
         static void FullView(DeskWindow host, WindowsView desktop)
         {
             host.PerformLayout();
@@ -24,6 +34,9 @@ internal sealed partial class DeskWindow
                 throw new Exception($"RDP layout mismatch: {host.WindowState}, client {host.ClientSize}, desktop {host.surface.Bounds}, inset {inset}");
         }
         FullView(form,view);
+        form.ClientSize = new Size(1152,648) + form.Padding.Size;
+        FullView(form,view);
+        if (view.ClientSize != new Size(1152,648)) throw new Exception("Unexpected full HD viewport");
         if (form.header.Visible) throw new Exception("Unexpected toolbar on startup");
         using (var paired = new DeskWindow("TEST-ID") { Opacity = 0, ShowInTaskbar = false })
         {
@@ -112,6 +125,7 @@ internal sealed partial class DeskWindow
         if (DesktopFiles.Valid("报告.txt",new string('字',32001)) || DesktopFiles.Valid("表.EXE","x"))
             throw new Exception("Invalid file accepted");
         var editor = shot with { App = "Notepad" };
+        VerifyLaunch(shot,ShouldBlock);
         new Request("date","type",Text:"20261230").Validate(editor);
         new Request("date","type",Text:"2026").Validate(shot with { App = "EXCEL" });
         new Request("word","type",Text:"第一行\r\n第二行👩‍💻",Mode:"document").Validate(editor);
@@ -122,6 +136,8 @@ internal sealed partial class DeskWindow
         ShouldBlock(() => new Request("lines","type",Text:"多\n行").Validate(editor));
         ShouldBlock(() => new Request("password","type",Text:"验‍证码").Validate(editor));
         VerifyFrames(ShouldBlock);
+        VerifyTasks(ShouldBlock);
+        VerifyReconnect(ShouldBlock);
         w.Change("agent", "Test");
         var token = w.gate.Issue(shot);
         w.Change("human", "Test"); ShouldBlock(w.gate.RequireAgent);
@@ -141,6 +157,107 @@ internal sealed partial class DeskWindow
         if (!DesktopFiles.Valid("会议纪要.txt", "第一行\n第二行") || DesktopFiles.Valid("..\\test.txt", "content") || DesktopFiles.Valid("NUL.txt", "content")) throw new Exception("Desktop file validation failed");
         w.ReleaseShare("stopped", "end"); ShouldBlock(() => w.gate.Set("agent"));
         Console.WriteLine("PASS: takeover / stale frame and message denied / idle expiry / pending cancellation / desktop files / stop");
+    }
+    static void VerifyReconnect(Action<Action> block)
+    {
+        using var w = new DeskWindow("retry");
+        w.BeginTask(new Request("start","open",Task:"保留任务"));
+        var lost = new WindowsView.Disconnect(2,12,"login");
+        w.Failed(lost.Describe(),lost);
+        if (!w.CanWait || !w.WaitingForReconnect || w.goal != "保留任务" || !w.note.Contains("登录尚未完成"))
+            throw new Exception("Interrupted logon ended the pending task");
+        block(w.gate.RequireAgent);
+        w.PauseTask();
+        if (w.CanWait || w.gate.State != "paused") throw new Exception("User pause ignored during disconnect");
+        w.Failed(lost.Describe(),lost);
+        if (w.CanWait || w.gate.State != "paused") throw new Exception("Disconnect overrode takeover");
+        w.connectionFailed=false;
+        w.Resume(true);
+        if (!w.CanWait || w.gate.State != "waiting") throw new Exception("Manual resume must wait for consent");
+        w.Change("agent","Test");
+        var frame = w.gate.Issue(new Shot([],1200,750,"old","old"));
+        var old = w.life.Token;
+        w.sentCount = 3;
+        var dropped = new WindowsView.Disconnect(2,12,"desktop");
+        w.Failed(dropped.Describe(),dropped);
+        if (w.gate.IsCurrent(frame) || !old.IsCancellationRequested || w.sentCount != 3 || !w.CanWait || w.note.Contains("登录尚未完成"))
+            throw new Exception("Stale frame, lost steps or incorrect disconnect phase");
+        block(w.gate.RequireAgent);
+        w.FinishTask();
+        if (w.CanWait || w.taskOpen) throw new Exception("Finished task kept waiting");
+        w.BeginTask(new Request("start2","open"));
+        w.Failed("unsupported");
+        if (w.CanWait) throw new Exception("Unrecoverable setup error kept waiting");
+    }
+    static void VerifyTasks(Action<Action> block)
+    {
+        using var image = new Bitmap(640,400);
+        using (var g=Graphics.FromImage(image)) {g.Clear(Color.White);g.FillRectangle(Brushes.Blue,20,40,200,80);}
+        var button = new DeskControl("Button","查询",120,80,false){Id=1};
+        var shot = Shot.Make(image,"1","sample") with {Controls=[button],
+            Windows=[new DeskApp(1,"sample","活动窗口",new Rectangle(0,0,640,400),true),new DeskApp(2,"sample","已加载",Rectangle.Empty,false)]};
+        var choose = new Request("id","control",Control:1);
+        var click = choose.ResolveControl(shot);
+        shot.Check(shot,click);
+        block(()=> (choose with {Control=2}).ResolveControl(shot));
+        block(()=> shot.Check(shot with {Controls=[button with {Name="取消"}]},click));
+        block(()=> shot.Check(shot with {Controls=[button with {X=140}]},click));
+        if (HasVisible(shot,"已加载") || !HasVisible(shot,"查询") || !HasVisible(shot,"活动"))
+            throw new Exception("Background window satisfied a foreground wait");
+        var book = new DeskApp(7,"EXCEL","采购.xlsx - Excel",Rectangle.Empty,false){State="maximized"};
+        var workbook = shot with { App="EXCEL", Windows=[book] };
+        if (FindDocument(workbook,"采购.xlsx") is not {Window:7,Active:false,State:"maximized"} ||
+            HasVisible(workbook,"采购.xlsx") || FindDocument(workbook,"购.xlsx")!=null ||
+            FindDocument(workbook with {Windows=[book with {App="msedge"}]},"采购.xlsx")!=null ||
+            FindDocument(workbook with {Windows=[book with {Title="采购.xlsx.bak"}]},"采购.xlsx")!=null)
+            throw new Exception("Workbook title, application and keyboard focus must be separate");
+        var area=new Rectangle(-8,1,1301,719);
+        var left=ChildShare.Half(area,false);var right=ChildShare.Half(area,true);
+        if (left.Right!=right.Left || Rectangle.Union(left,right)!=area) throw new Exception("Window layout");
+        if (OfficeFiles.Valid("报表.xlsx","x"+new string('\t',64)) || OfficeFiles.Valid("报表.docx","\x01") ||
+            OfficeFiles.Valid("..\\其它.xlsx","a") || OfficeFiles.Valid("旧.xlsm","a") ||
+            OfficeFiles.Valid("NUL.docx","x")) throw new Exception("Invalid Office input");
+        foreach (var file in new [] {"报表.xlsx","会议.docx"})
+        {
+            const string text="编号\t结果\n001\t19\n002\t=1+1\n003\t中文 <&>";
+            var bytes=OfficeFiles.Build(file,text);
+            if (!bytes.SequenceEqual(OfficeFiles.Build(file,text))) throw new Exception("File verification unstable");
+            using var zip=new System.IO.Compression.ZipArchive(new MemoryStream(bytes));
+            foreach (var entry in zip.Entries)
+            {
+                using var stream=entry.Open();
+                var xml=System.Xml.Linq.XDocument.Load(stream);
+                if (xml.Descendants().Any(el=>el.Name.LocalName=="f")) throw new Exception("Formula in output");
+                if (entry.FullName is "xl/worksheets/sheet1.xml" or "word/document.xml" &&
+                    !xml.Descendants().Any(e => e.Name.LocalName=="t" && e.Value=="中文 <&>")) throw new Exception("Text lost");
+            }
+        }
+    }
+    static void VerifyLaunch(Shot shot, Action<Action> block)
+    {
+        const string url="https://example.org/start?a=1&b=2";
+        var options=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",3,@"C:\Local Data",url);
+        if (options.UseShellExecute || !options.ArgumentList.Contains("--new-window") || options.ArgumentList.Last()!=url ||
+            !options.ArgumentList.Contains(@"--user-data-dir=C:\Local Data\AivdDesk\Browsers\Edge\Session-3"))
+            throw new Exception("Browser data or window mode not isolated");
+        new Request("web","launch",App:"edge",Url:url).Validate(shot);
+        foreach (var bad in new[] {"file:///C:/example","javascript:void(0)","https://name@host/","--new-window","http://","https://host/\r\n"})
+            block(()=>new Request("web","launch",App:"browser",Url:bad).Validate(shot));
+        block(()=>new Request("web","launch",App:"paint",Url:url).Validate(shot));
+        block(()=>new Request("app","launch",App:"installed",AppId:1).Validate(shot));
+        if (ChildShare.NormalApp("Setup",@"D:\Apps\Setup.exe") || ChildShare.NormalApp("Browser",@"D:\Apps\msedge.exe") ||
+            ChildShare.NormalApp("Test",@"D:\Apps\cmd.exe") || ChildShare.NormalApp("Test",@"\\server\sample\test.exe"))
+            throw new Exception("Unexpected shortcut target");
+        var sample = new InstalledApp(1,"Example","Sample") { PathOnDisk=@"D:\Example\Sample.exe" };
+        var previous = shot with { InstalledApps=[sample], Windows=[new DeskApp(1,"Sample","Old",Rectangle.Empty,true){ Ref="a" }] };
+        var launch=new Request("app","launch",App:"installed",AppId:1);
+        launch.Validate(previous);
+        block(()=> (launch with { AppId=2 }).Validate(previous));
+        if (System.Text.Json.JsonSerializer.Serialize(previous,Program.Json).Contains("Sample.exe")) throw new Exception("Local path in observation");
+        var after=shot with {Windows=[new DeskApp(1,"Sample","New",Rectangle.Empty,true){Ref="b"},previous.Windows[0] with { Id=2,Active=false }]};
+        if (CompareLaunch(launch,previous,after) is not {State:"newWindow",Window:1,Active:true} ||
+            CompareLaunch(launch,previous,previous)?.State!="existingOnly" || CompareLaunch(launch,previous,shot)?.State!="unconfirmed")
+            throw new Exception("Incorrect launch feedback");
     }
     static void VerifyFrames(Action<Action> block)
     {

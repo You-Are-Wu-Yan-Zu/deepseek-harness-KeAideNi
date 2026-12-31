@@ -40,11 +40,17 @@ internal sealed class DesktopFiles : IDisposable
     public static void Create(string? name, string? text)
     {
         if (!Valid(name,text) || string.IsNullOrEmpty(Location)) throw new InvalidOperationException("请指定新的桌面文本文件名，支持 txt、md、csv、tsv、json、log。");
-        string path = Path.Combine(Location, name!);
+        WriteNew(name!,Encoding.UTF8.GetBytes(text!));
+    }
+    internal static void WriteNew(string name,byte[] bytes)
+    {
+        if (string.IsNullOrEmpty(Location) || !(Valid(name,"x") || OfficeFiles.ValidName(name)))
+            throw new InvalidOperationException("请提供共用桌面上的新文件名。");
+        string path = Path.Combine(Location, name);
         try
         {
             using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            output.Write(Encoding.UTF8.GetBytes(text!));
+            output.Write(bytes);
             output.Flush(true);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -57,11 +63,15 @@ internal sealed class DesktopFiles : IDisposable
     public static bool MatchesCreated(string? name, string? text)
     {
         if (!Valid(name, text) || string.IsNullOrEmpty(Location)) return false;
+        return MatchesBytes(name!,Encoding.UTF8.GetBytes(text!));
+    }
+    internal static bool MatchesBytes(string name,byte[] expected)
+    {
+        if (string.IsNullOrEmpty(Location) || !(Valid(name,"x") || OfficeFiles.ValidName(name))) return false;
         try
         {
             string path = Path.Combine(Location, name!);
             if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return false;
-            byte[] expected = Encoding.UTF8.GetBytes(text!);
             using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (input.Length != expected.Length) return false;
             byte[] actual = new byte[expected.Length];

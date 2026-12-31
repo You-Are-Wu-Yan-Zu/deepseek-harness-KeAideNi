@@ -76,13 +76,35 @@ internal static class Program
         try { return Run(args); }
         catch (Exception ex)
         {
-            if (args.Length == 0) MessageBox.Show(ex.Message, DisplayName);
+            if (args.Length == 0 || args is ["--child-browser"]) MessageBox.Show(ex.Message, DisplayName);
             else Console.Error.WriteLine(ex.GetType().Name + ": " + ex.Message);
             return 1;
         }
     }
     static int Run(string[] args)
     {
+        if (args is ["--fit-display"])
+        {
+            var result = DesktopLayout.Fit();
+            MessageBox.Show(result switch {
+                DesktopLayout.Result.Outside => "请在已连接的本机子桌面里运行显示修复。",
+                DesktopLayout.Result.Adjusted => "已将动态壁纸调整到当前子桌面的完整尺寸。",
+                DesktopLayout.Result.Unconfirmed => "未能确认壁纸已铺满。请检查子桌面里的壁纸程序。",
+                _ => "没有发现可自动调整的旧尺寸壁纸。"
+            }, DisplayName);
+            return 0;
+        }
+        if (args is ["--child-browser"])
+        {
+            DesktopLayout.Fit();
+            var app = Browser.Launch("browser",null);
+            for (int attempt=0; attempt<60; attempt++)
+            {
+                if (ChildShare.HasBrowserWindow(app)) return 0;
+                Thread.Sleep(200);
+            }
+            throw new InvalidOperationException("已发出启动请求，但尚未在子桌面找到浏览器窗口。请查看子桌面任务栏或系统提示。");
+        }
         if (args is ["--check-controls"]) { DeskWindow.VerifyControls(); return 0; }
         if (args is ["--check-windows"]) { DeskWindow.VerifyWindows(); return 0; }
         if (args is ["--host", var owner] && owner.Length is > 0 and <= 10) { new DeskWindow(owner).RunDesktop(); return 0; }

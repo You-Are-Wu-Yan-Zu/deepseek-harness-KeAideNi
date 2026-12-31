@@ -4,12 +4,14 @@ namespace AivdDesk;
 internal sealed partial class DeskWindow
 {
     bool opening;
+    WindowsView.Disconnect? disconnect;
+    string? failureText;
     async void OpenDesktop()
     {
         if (quitting || opening || pairing || desk != null) return;
         opening = true;
         var old = windows; windows = null; old?.Dispose();
-        childId = -1; connectionFailed = false;
+        childId = -1; connectionFailed = false; disconnect = null; failureText = null;
         try
         {
             if (SystemDesk.Here != SystemDesk.ConsoleId || !SystemDesk.OnDefaultDesktop)
@@ -37,7 +39,7 @@ internal sealed partial class DeskWindow
             var w = new WindowsView(); windows = w;
             w.Progress += Track;
             w.Status += text => { if (windows == w) { note = text; UpdateControls(); } };
-            w.Lost += text => { if (windows == w) Failed(text); };
+            w.Lost += text => { if (windows == w) Failed(text, w.LastDisconnect); };
             w.LoggedOn += n =>
             {
                 if (windows != w || connectionFailed || quitting) return;
@@ -51,11 +53,12 @@ internal sealed partial class DeskWindow
         catch (Exception ex) { Failed(Explain(ex)); }
         finally { opening = false; }
     }
-    void Failed(string text)
+    void Failed(string text, WindowsView.Disconnect? detail = null)
     {
         if (quitting) return;
         connectionFailed = true; childId = -1;
-        ReleaseShare("waiting", text);
+        disconnect = detail; failureText = text;
+        ReleaseShare(gate.State == "paused" ? "paused" : "waiting", text);
     }
     Task? listener;
     async void Pair(int id)
@@ -126,6 +129,7 @@ internal sealed partial class DeskWindow
         state = gate.State,
         source = childId > 0 ? $"Windows  ·  子会话 {childId}" : null,
         connection = connectionFailed ? "failed" : childId > 0 ? "connected" : "connecting",
+        disconnect, waitingForReconnect = WaitingForReconnect, awaitingLogin = windows?.AwaitingLogin == true,
         actions = desk?.Actions ?? [],
         launchableApps = desk != null && gate.State == "agent" && !liveCheck ? launchableApps : [],
         pairing, taskOpen, desktopFiles = desk?.FilesStatus,
@@ -135,6 +139,8 @@ internal sealed partial class DeskWindow
         {
             "agent" => "请调用 desk_observe。每次操作后重新观察。",
             "human" => taskOpen ? "等待本人说继续。" : "已交还用户。下一项任务使用 desk_open。",
+            _ when connectionFailed => failureText + (taskOpen ? " 任务已保留，重连后需本人重新确认共享。" : "") +
+                (gate.State == "paused" ? " 已暂停，重连后请等本人说“继续”。" : ""),
             "paused" => note + " 等待本人在原对话说“继续”后调用 desk_resume。不要截图或重复操作。",
             _ when !taskOpen => "任务已结束。下一项任务使用 desk_open。",
             _ => note
@@ -158,8 +164,11 @@ internal sealed partial class DeskWindow
         {
             if (r.Op == "observe")
             {
-                var s = await d.Observe(ct);
-                ct.ThrowIfCancellationRequested(); return Frame(d, s, false);
+                if (r.DelayMs is <0 or >10000) throw new InvalidOperationException("等待时间需在 0 到 10000 毫秒之间。");
+                if (r.DelayMs>0) await Task.Delay(r.DelayMs,ct);
+                CheckTime(); gate.RequireAgent(); ct.ThrowIfCancellationRequested();
+                var s = await ObserveUntil(d,r,ct);
+                ct.ThrowIfCancellationRequested(); return Frame(d, s, false, waitedFor:r.Until);
             }
             if (!d.Actions.Contains(r.Op)) throw new InvalidOperationException("不支持此操作。");
             if (r.Op == "zoom")
@@ -177,17 +186,21 @@ internal sealed partial class DeskWindow
                 }
                 return new { png = original.Crop(r), r.Width, r.Height, r.Frame, origin = new { r.X, r.Y }, next = "局部坐标需加上 origin 才是原图坐标。" };
             }
+            if (r.Op == "control") r = r.ResolveControl(gate.Current(r));
+            if (r.Op == "open_file" && (r.FileName == null || !taskFiles.Contains(r.FileName)))
+                throw new InvalidOperationException("只能打开本次任务中新建、已回读核对的桌面文件。");
             var seen = gate.Consume(r);
             ct.ThrowIfCancellationRequested(); CheckTime(); gate.RequireAgent();
             await d.Act(r, seen, ct, CheckTime);
             sentCount++;
+            if (r.Op == "open_file" && !ct.IsCancellationRequested) openedDocument = r.FileName;
             if (ct.IsCancellationRequested)
                 return new { sent = true, verified = false, state = gate.State, desktopFiles = d.FilesStatus, step = sentCount,
-                    createdFile = r.Op == "save_text" ? r.FileName : null, next = "已交还控制，最后一个动作此前已发出。请勿重发。" };
+                    createdFile = r.SavesFile ? r.FileName : null, next = "已交还控制，最后一个动作此前已发出。请勿重发。" };
             RefreshIdle();
             note = $"DeepSeek · 第 {sentCount} 步  /  {seen.App}  /  正在核对结果";
             UpdateControls();
-            return await AfterStep(d,r,ct);
+            return await AfterStep(d,r,seen,ct);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
         {

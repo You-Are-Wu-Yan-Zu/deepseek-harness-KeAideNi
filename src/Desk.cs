@@ -6,9 +6,19 @@ namespace AivdDesk;
 
 internal sealed record Request(string Id, string Op, string? Frame = null, int X = -1, int Y = -1, string? Button = null, string? Text = null, string? Key = null, int Steps = 0,
     string? Task = null, int Window = 0, string? App = null, int ToX = -1, int ToY = -1, int Width = 0, int Height = 0, long UserAt = 0, bool Continue = false, string? FileName = null,
-    string? Mode = null, int TargetWindow = 0, string? Detail = null)
+    string? Mode = null, int TargetWindow = 0, string? Detail = null, string? Url = null,
+    string? FindApp = null, int AppId = 0, int DelayMs = 0, int Control = 0, string? Until = null,
+    int TimeoutMs = 0, string? Layout = null, string? Read = null)
 {
+    public bool SavesFile => Op is "save_text" or "save_office";
     public bool Pointer => Op is "click" or "scroll" or "move" or "drag" or "zoom";
+    public Request ResolveControl(Shot shot)
+    {
+        if (Op != "control") return this;
+        var target = shot.Controls.SingleOrDefault(c => c.Id == Control && Control > 0)
+            ?? throw new InvalidOperationException("未找到所选控件，请重新观察。");
+        return this with { Op = "click", X = target.X, Y = target.Y, Button = Button ?? "left" };
+    }
     bool ValidInput(Shot shot)
     {
         if (Text is not { Length: > 0 and <= 2000 } || Mode is not (null or "text" or "document")) return false;
@@ -16,18 +26,29 @@ internal sealed record Request(string Id, string Op, string? Frame = null, int X
         bool editor = app is "notepad" or "winword" or "wordpad";
         if (Mode == "document" && !editor)
             throw new InvalidOperationException("多行输入仅支持记事本和 Word 正文；其他应用请单行输入。");
-        string plain = Text.Replace("\u200D", "");
-        if (Mode == "document") plain = plain.Replace("\r", "").Replace("\n", "");
-        if (string.IsNullOrWhiteSpace(plain) && Text.Contains('\u200D')) return false;
-        if (Regex.IsMatch(plain, @"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|密码|验证码|口令|password|bearer\s|api[_-]?key|sk-[a-z0-9]{12,}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return false;
+        if (!OrdinaryText(Text,Mode == "document")) return false;
         if (!editor && app is not ("excel" or "calc" or "calculatorapp" or "calculator") &&
-            Regex.IsMatch(plain.Trim(), @"^\d{4,8}$"))
+            Regex.IsMatch(Text.Replace("\u200D","").Trim(), @"^\d{4,8}$"))
             throw new InvalidOperationException("此应用的短数字可能是验证码，请人工处理。年份、日期等可在记事本或表格正文中输入。");
         return true;
     }
+    internal static bool OrdinaryText(string value,bool multiline)
+    {
+        string plain = value.Replace("\u200D", "");
+        if (multiline) plain = plain.Replace("\r", "").Replace("\n", "");
+        if (string.IsNullOrWhiteSpace(plain) && value.Contains('\u200D')) return false;
+        return !Regex.IsMatch(plain, @"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|密码|验证码|口令|password|bearer\s|api[_-]?key|sk-[a-z0-9]{12,}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
     public void Validate(Shot shot)
     {
+        if (Url != null)
+        {
+            if (Op != "launch" || !Browser.IsBrowser(App)) throw new InvalidOperationException("网址只能用于启动浏览器。");
+            Browser.Address(Url);
+        }
         if (Pointer && (X < 0 || Y < 0 || X >= shot.Width || Y >= shot.Height)) throw new InvalidOperationException("坐标不在图内。");
+        if (Control != 0 && (Op != "click" || !shot.Controls.Any(c => c.Id == Control && c.X == X && c.Y == Y)))
+            throw new InvalidOperationException("目标控件与画面不符，请重新观察。");
         bool valid = Op switch
         {
             "click" => Button is "left" or "double" or "right" or "middle",
@@ -35,9 +56,14 @@ internal sealed record Request(string Id, string Op, string? Frame = null, int X
             "drag" => ToX >= 0 && ToY >= 0 && ToX < shot.Width && ToY < shot.Height && (ToX != X || ToY != Y) &&
                 (TargetWindow == 0 || shot.Windows.Any(w => w.Id == TargetWindow && w.Bounds.Contains(ToX, ToY))),
             "zoom" => (Detail is null or "preview" or "native") && Width > 0 && Height > 0 && Width <= shot.Width - X && Height <= shot.Height - Y,
-            "switch" => Window is >= 1 and <= 24 && shot.Windows.Any(w => w.Id == Window),
-            "launch" => App != null && ChildShare.LaunchNames.Contains(App),
+            "switch" => Window is >= 1 and <= 128 && shot.Windows.Any(w => w.Id == Window),
+            "window" => Window is >= 1 and <= 128 && shot.Windows.Any(w => w.Id == Window) &&
+                Layout is "left" or "right" or "maximize" or "restore" or "minimize",
+            "launch" => App == "installed" ? AppId is >= 1 and <= 20 && shot.InstalledApps.Any(a => a.Id == AppId)
+                : AppId == 0 && App != null && ChildShare.LaunchNames.Contains(App),
             "save_text" => DesktopFiles.Valid(FileName, Text),
+            "save_office" => OfficeFiles.Valid(FileName, Text),
+            "open_file" => OfficeFiles.ValidName(FileName) || DesktopFiles.Valid(FileName, "x"),
             "scroll" => Steps is >= -5 and <= 5 && Steps != 0,
             "key" => Key is "Enter" or "Tab" or "Backspace" or "Escape" or "Left" or "Right" or "Up" or "Down" or "Home" or "End"
                 or "PageUp" or "PageDown" or "Space" or "Delete" or "F2" or "F5" or "F11" or "Shift+Tab" or "Shift+Left" or "Shift+Right"
@@ -56,7 +82,9 @@ internal sealed record Shot(byte[] Png, int Width, int Height, string Focus, str
     public int NativeWidth { get; init; }
     public int NativeHeight { get; init; }
     public DeskApp[] Windows { get; init; } = [];
+    public InstalledApp[] InstalledApps { get; init; } = [];
     public DeskControl[] Controls { get; init; } = [];
+    public string? Selection { get; init; }
     public Point Cursor { get; init; }
     public string WindowId { get; init; } = "";
     public byte[] Crop(Request r)
@@ -106,6 +134,8 @@ internal sealed record Shot(byte[] Png, int Width, int Height, string Focus, str
     {
         cmd.Validate(this);
         if (now.Focus != Focus || Width != now.Width || Height != now.Height) throw new InvalidOperationException("目标窗口已变化，请重新观察。");
+        if (cmd.Control != 0 && !now.Controls.Any(Controls.Single(c => c.Id == cmd.Control).SameTarget))
+            throw new InvalidOperationException("目标控件已移动或名称变化，请重新观察。");
         using var a = Bitmap(); using var b = now.Bitmap();
         void Compare(int left, int top, int right, int bottom, int step)
         {

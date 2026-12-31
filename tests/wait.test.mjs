@@ -6,13 +6,15 @@ import {EventEmitter} from 'node:events'
 import {PassThrough} from 'node:stream'
 import {applyLiveCheck} from '../index.js'
 
-test('A delayed first share stays in the same call; a takeover ends waiting immediately', async t=>{
+test('A manual reconnect and delayed share stay in the same call; pause and setup failure end waiting', async t=>{
   // Simulate an interactive host without touching any Windows desktop.
   const host=new EventEmitter(), tools=new Map(), cleanup=[]
   host.stdin=new PassThrough()
   host.stdout=new PassThrough()
   const waiting={state:'waiting',connection:'connected',pairing:true,taskOpen:true}
-  const replies=[waiting,waiting,waiting,{state:'agent'}, {state:'paused',taskOpen:true}, {...waiting,pairing:false}]
+  const offline={state:'waiting',taskOpen:true,connection:'failed',pairing:false,waitingForReconnect:true}
+  const replies=[waiting,offline,offline,{...waiting,connection:'connecting',pairing:false},waiting,{state:'agent'},
+    {...offline,state:'paused'}, {...offline,waitingForReconnect:false}, {...waiting,pairing:false}]
   const requests=[]
   host.stdin.on('data',line=>{
     const {id,op}=JSON.parse(line.toString())
@@ -33,6 +35,10 @@ test('A delayed first share stays in the same call; a takeover ends waiting imme
   await ask('open')
   assert.equal((await ask('wait')).state,'agent')
   assert.equal((await ask('wait')).state,'paused')
+  assert.equal((await ask('wait')).waitingForReconnect,false)
   assert.equal((await ask('wait')).pairing,false)
+  replies.push(...Array(6).fill(offline),{state:'agent'})
+  assert.deepEqual(await ask('wait'),offline)
+  assert.equal(replies.length,1)
   assert.ok(requests.every(op=>op==='open'||op==='wait'))
 })

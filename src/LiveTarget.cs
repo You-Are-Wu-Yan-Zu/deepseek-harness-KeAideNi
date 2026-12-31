@@ -6,7 +6,7 @@ internal sealed class LiveTarget : Form
 {
     const string Sample = "你好，子桌面";
     readonly TextBox editor = new() { Dock = DockStyle.Top, MaxLength = 20, Font = PaintKit.Font(25), ImeMode = ImeMode.Disable };
-    readonly Button verify = new() { Text = "等待助手自动点击", Dock = DockStyle.Bottom, Height = 110, BackColor = PaintKit.Mint, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+    readonly Button verify = new() { Text = "等待本机测试点击", Dock = DockStyle.Bottom, Height = 110, BackColor = PaintKit.Mint, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
     readonly Label status = new() { Text = "正在自动测试，暂时不用操作。", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
     bool clicked;
     public LiveTarget()

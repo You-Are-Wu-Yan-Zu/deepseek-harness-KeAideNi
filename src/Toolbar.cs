@@ -14,6 +14,12 @@ internal sealed partial class DeskWindow
         Text = "⠿", ForeColor = Color.White, Width = 34, Height = 32, Margin = new Padding(2),
         Cursor = Cursors.SizeAll, TextAlign = ContentAlignment.MiddleCenter, AccessibleName = "移动窗口"
     };
+    readonly Label loginHint = new()
+    {
+        Text = "若 Windows 提示登录，请及时在窗口内验证",
+        ForeColor = Color.White, Width = 296, Height = 32, Margin = new Padding(2),
+        Font = PaintKit.Font(14), TextAlign = ContentAlignment.MiddleCenter, Visible = false
+    };
     readonly Button shrink = Btn("─", Ink, 36), expand = Btn("□", Ink, 36),
         resize = Btn("↘", Ink, 36), exit = Btn("×", Ink, 36);
     readonly ToolTip hints = new();
@@ -32,8 +38,8 @@ internal sealed partial class DeskWindow
     }
     void SetUpToolbar()
     {
-        header.Controls.AddRange([grip, retry, start, take, stop, settings, shrink, expand, resize, exit]);
-        hints.SetToolTip(settings, "分辨率与剪贴板 · 打开设置将暂停助手");
+        header.Controls.AddRange([grip, loginHint, retry, start, take, stop, settings, shrink, expand, resize, exit]);
+        hints.SetToolTip(settings, "分辨率与剪贴板 · 打开设置将暂停 DeepSeek Harness");
         settings.Click += (_, _) => ConfigureView();
         Controls.Add(header);
         header.BringToFront();
@@ -108,7 +114,7 @@ internal sealed partial class DeskWindow
             Math.Abs(at.X - ClientSize.Width / 2) <= LogicalToDeviceUnits(105);
         if (header.Visible)
         {
-            if (connectionFailed || (liveCheck && gate.State == "paused") || resize.Capture || edge || (over && header.Bounds.Contains(at))) hideAfter = now + 450;
+            if (connectionFailed || loginHint.Visible || (liveCheck && gate.State == "paused") || resize.Capture || edge || (over && header.Bounds.Contains(at))) hideAfter = now + 450;
             else if (now >= hideAfter) header.Hide();
             hoverSince = 0;
         }

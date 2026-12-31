@@ -76,7 +76,7 @@ try{
       await delay(50)
       try{
         const entries=ctx.tools.getAll()
-        if(!required || (entries.length===18 && ctx.tools.get('desk_status') && ctx.tools.get('desk_open'))) return
+        if(!required || (entries.length===22 && ctx.tools.get('desk_status') && ctx.tools.get('desk_open'))) return
       }catch(e){if(!e.message.includes('tool registry is unavailable')) throw e}
     }
     throw Error('等待 Harness 工具注册超时。')

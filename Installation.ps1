@@ -30,6 +30,34 @@ function Get-DesktopInstallState([string]$ProfileDirectory, [string]$SourceRoot)
     [pscustomobject]@{ Registered=$registered; Source=$declared; Target=$linked; Problem=$problem
         Here=(!$problem -and $linked -eq [IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')) }
 }
+function Set-ChildBrowserLink([string]$Folder, [string]$Runner, [string]$OldRunner) {
+    if (!(Test-Path -LiteralPath $Folder -PathType Container)) {return}
+    $browser = @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+        "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+    ) | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
+    if (!$browser) {return}
+    $file=Join-Path $Folder '子桌面浏览器.lnk'
+    $shortcut=(New-Object -ComObject WScript.Shell).CreateShortcut($file)
+    if (Test-Path -LiteralPath $file) {
+        if ($shortcut.Arguments -ne '--child-browser' -or $shortcut.TargetPath -notin @($Runner,$OldRunner)) {
+            Write-Warning "已保留其他同名快捷方式：$file"
+            return
+        }
+        if ($shortcut.TargetPath -eq $Runner) {return}
+    }
+    $shortcut.TargetPath=$Runner
+    $shortcut.WorkingDirectory=Split-Path -LiteralPath $Runner
+    $shortcut.Arguments='--child-browser'
+    $shortcut.IconLocation="$browser,0"
+    $shortcut.Description='在本机子桌面打开独立浏览器窗口'
+    $shortcut.Save()
+    Write-Host '已添加「子桌面浏览器」，请在子桌面内打开。'
+}
 function Assert-DesktopPackage([string]$Directory) {
     $info=Get-Content -LiteralPath (Join-Path $Directory 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($info.name -ne '@local/aivd-desk' -or $info.exports.'.' -ne './index.js' -or $info.displayName -ne '屏幕面前可爱的你记得开心一点') { throw '插件入口或名称不匹配。' }

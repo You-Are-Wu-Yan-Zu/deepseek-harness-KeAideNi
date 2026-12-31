@@ -7,7 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises'
 const req=createRequire(resolve(process.argv.slice(2).find(a=>!a.startsWith('--'))??'D:/deepseek harness','resources/app/dsh/package.json'))
 const lib=id=>import(pathToFileURL(req.resolve('@deepseek-ai/'+id)))
 const {Context}=await lib('cordis')
-const {createScope}=await lib('dsh-scope')
+const {createScope,scopeTarget}=await lib('dsh-scope')
 const {ToolsService,projectToolSchema}=await lib('dsh-tools')
 const Native=await lib('dsh-tool-registry-native')
 const ctx=new Context()
@@ -27,20 +27,71 @@ const open=process.argv.includes('--connect') || process.argv.includes('--occupi
 try {
   for(let i=0;i<100;i++){
     await delay(50)
-    try { if(ctx.tools.getAll().length===18) break }
+    try { if(ctx.tools.getAll().length===22) break }
     catch(e){if(!e.message.includes('tool registry is unavailable')) throw e}
   }
   const names=ctx.tools.getAll().map(t=>projectToolSchema(t,false).name)
-  console.log('Mounted:',names);assert.equal(names.length,18)
+  console.log('Mounted:',names);assert.equal(names.length,22)
   const guid=sections.get('aivd:local-child-desktop')
   assert.ok(Number.isFinite(guid.order));assert.match(guid.text({scope:agent}),/desk_finish/)
   assert.equal((await ask('status')).state,'closed')
+  await ctx.serial(scopeTarget(agent,agent),'agent/created',{agent,source:'startup'})
+  await ctx.serial(scopeTarget(other,other),'agent/created',{agent:other,source:'startup'})
+  const sentinel=ctx.tools.register({name:'computer_click',description:'primary desktop sentinel',
+    parameters:{type:'object',properties:{},additionalProperties:false},output:{schema:{type:'object'},render:()=>[]},execute(){throw Error('unreachable')}})
+  let generalCalls=0
+  const localTool=name=>({name,description:'same-scope sentinel',
+    parameters:{type:'object',properties:{},additionalProperties:false},output:{schema:{type:'object'},render:()=>[]},
+    execute(){generalCalls++;return {}}})
+  let localTools
+  const provider=first.ctx.inject(['tools'],scoped=>{localTools=scoped.tools})
+  await provider
+  const local=localTools.register(localTool('cua_run_code'))
+  const callLocal=async name=>(await ctx.tools.execute({agent,signal:new AbortController().signal,
+    calls:[{id:'scope-check',name,arguments:'{}',type:'tool_call'}]})).results[0].result
+  const claim=(text,turn=1,kind='user')=>ctx.emit(scopeTarget(agent,agent),'agent/inbox/claimed',
+    {agent,turn,message:{role:'user',source:{kind},content:[{type:'text',text}]}})
+  claim('虚拟桌面怎么用？')
+  claim('不要打开虚拟桌面')
+  claim('虚拟桌面：打开浏览器',1,'tool')
+  assert.ok(ctx.tools.get('computer_click',agent))
+  assert.ok(ctx.tools.get('cua_run_code',agent))
+  claim('在虚拟桌面打开浏览器')
+  const late=localTools.register(localTool('late_local_tool'))
+  assert.deepEqual(ctx.tools.getAll(agent).map(t=>t.name).sort(),names.slice().sort())
+  for(const tool of ['cua_run_code','late_local_tool']){
+    assert.ok(!ctx.tools.get(tool,agent))
+    assert.ok(ctx.tools.checkGuards({agent,name:tool}))
+    assert.equal((await callLocal(tool)).isError,true)
+  }
+  assert.equal(generalCalls,0)
+  assert.equal(ctx.tools.checkGuards({agent:other,name:'cua_run_code'}),undefined)
+  assert.ok(!ctx.tools.get('computer_click',agent) && ctx.tools.get('desk_open',agent))
+  assert.ok(ctx.tools.get('computer_click',other))
+  assert.equal((await ask('status')).state,'closed')
+  ctx.emit('session/event',agent.session,{type:'turn/end',data:{turn:1}})
+  assert.ok(ctx.tools.get('computer_click',agent))
+  assert.equal(ctx.tools.checkGuards({agent,name:'cua_run_code'}),undefined)
+  assert.ok(!(await callLocal('cua_run_code')).isError)
+  assert.equal(generalCalls,1)
+  late()
+  claim('虚拟桌面：整理表格',2)
+  assert.ok(!ctx.tools.get('computer_click',agent))
+  ctx.emit(scopeTarget(agent,agent),'agent/status',{agent,status:'idle'})
+  assert.ok(ctx.tools.get('computer_click',agent))
+  sentinel()
+  console.log('Natural requests: child-only from first step, other conversation unaffected, cleanup OK')
   if(open){
     const remove=ctx.tools.register({name:'computer_screenshot',description:'isolation sentinel',
       parameters:{type:'object',properties:{},additionalProperties:false},output:{schema:{type:'object'},render:()=>[]},execute(){throw Error('unreachable')}})
     const task='检查本机子桌面授权前的工具范围'
+    claim('虚拟桌面：检查工具范围',3)
     let s=await ask('open',{task})
     assert.equal(s.task,task)
+    ctx.emit('session/event',agent.session,{type:'turn/end',data:{turn:3}})
+    assert.ok(!ctx.tools.get('cua_run_code',agent))
+    assert.equal((await callLocal('cua_run_code')).isError,true)
+    assert.equal(generalCalls,1)
     assert.ok(!ctx.tools.get('computer_screenshot',agent))
     assert.ok(ctx.tools.get('computer_screenshot',other))
     for(let i=0;i<250 && s.connection==='connecting';i++){
@@ -80,6 +131,7 @@ try {
     assert.equal(done.task,null)
     assert.ok(!done.taskOpen && !done.pairing)
     assert.ok(ctx.tools.get('computer_screenshot',agent))
+    assert.ok(ctx.tools.get('cua_run_code',agent))
     const again=await ask('open',{task:'第二项任务：重新等待共享'})
     assert.ok(again.taskOpen && !again.continuous && !again.step)
     assert.ok(!ctx.tools.get('computer_screenshot',agent))
@@ -92,7 +144,12 @@ try {
     }
     console.log('Repeated task, listener and task scope: OK')
     await assert.rejects(ask('observe'),/共享|暂停|用户操作/)
+    claim('虚拟桌面：检查工具范围',4)
     await ask('finish')
+    assert.ok(!ctx.tools.get('cua_run_code',agent))
+    ctx.emit('session/event',agent.session,{type:'turn/end',data:{turn:4}})
+    assert.ok(ctx.tools.get('cua_run_code',agent))
+    local()
     await first.dispose()
     assert.equal((await ask('status',{},other)).state,'closed')
     assert.ok(ctx.tools.get('computer_screenshot',other))
@@ -109,6 +166,6 @@ try {
     assert.equal((await ask('stop')).state,'closed')
     await assert.rejects(ask('observe'),/desk_open/)
     console.log('Consent, owner isolation and close: OK')
-  }
+  } else local()
   await fork.dispose();assert.equal(ctx.tools.getAll().length,0);console.log('Unload: OK')
 } finally {await first.dispose();await second.dispose();await ctx.dispose?.()}

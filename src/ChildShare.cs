@@ -13,6 +13,7 @@ internal sealed partial class ChildShare : Form
     readonly Button end = new() { Text = "停止共享", Width = 88, FlatStyle = FlatStyle.Flat, Dock = DockStyle.Right, BackColor = PaintKit.Red, ForeColor = Color.White };
     readonly NamedPipeClientStream channel = new(".", Wire.Name(SystemDesk.Here), PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
     readonly Dictionary<string, (Shot shot, long when)> images = new();
+    readonly Dictionary<string,byte[]> savedFiles = new(StringComparer.OrdinalIgnoreCase);
     bool consent; string? lastObservation;
     LiveTarget? testWindow;
     readonly bool logLive;
@@ -78,12 +79,13 @@ internal sealed partial class ChildShare : Form
             if (hello.Session != SystemDesk.Here || !SystemDesk.OnDefaultDesktop) throw new IOException("未确认子桌面。");
             bool shared = DesktopFiles.Shared(hello.Desktop);
             string help = hello.CheckOnly ? "本机联调：专用输入窗口、自动接管和临时桌面文本验证。画面在本机处理。" :
-                $"DeepSeek 对话 …{hello.Owner}\n当前任务：{hello.Task ?? "本机桌面操作"}\n\n本窗口内的任务可直接操作应用和文件，不再逐步确认。整个子桌面截图、窗口标题和控件会返回 Harness，可能发给模型。";
+                $"DeepSeek Harness 对话 …{hello.Owner}\n当前任务：{hello.Task ?? "本机桌面操作"}\n\n由此对话直接操作应用和文件，无需逐步批准。子桌面截图、窗口标题、可见控件及选中文字可能发给模型。";
             string files = shared ? "两个桌面共用同一份桌面文件。" : "两个桌面目录不同，未启用共用文件。";
             if (hello.Clipboard) files += "\n已请求共用剪贴板，子桌面应用可能粘贴主桌面内容。";
-            if (!await Confirm($"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n移动鼠标不会暂停。点击、滚动、触摸或按键可接管，在原对话说“继续”恢复。关闭窗口即结束共享。\n\n开启本次协作？")) return;
+            if (!await Confirm($"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n移动鼠标不会暂停。点击、滚动、触摸或按键可接管，在原对话说“继续”恢复。关闭窗口即结束共享。\n\n允许 DeepSeek Harness 接手子桌面？")) return;
             using var watcher = shared ? new DesktopFiles() : null;
-            consent = true; Bound(); Trace("shared"); notice.Text = "已共享 · 无需重复打开";
+            consent = true; Bound(); Trace("shared"); notice.Text = "DeepSeek Harness · 已连接";
+            if (!hello.CheckOnly) DesktopLayout.Fit();
             // Keep the local stop control available from the child taskbar,
             // without obscuring the upper-left corner of the desktop.
             TopMost = false;
@@ -104,7 +106,9 @@ internal sealed partial class ChildShare : Form
                     if (r.Op == "ping") answer = new(r.Id);
                     else if (r.Op == "observe")
                     {
-                        var shot = await Task.Run(() => ReadChild(true)); Bound();
+                        var apps = r.FindApp != null && testWindow == null ? SearchApps(r.FindApp) : Array.Empty<InstalledApp>();
+                        var shot = await Task.Run(() => ReadChild(true, r.Read == "selection" && testWindow == null)); Bound();
+                        shot = shot with { InstalledApps = apps };
                         if (testWindow != null) shot = shot with { Target = testWindow.Describe(shot, Area) };
                         foreach (string k in images.Where(x => Environment.TickCount64 - x.Value.when > 90000).Select(x => x.Key).ToArray()) images.Remove(k);
                         images.Remove(lastObservation ?? ""); lastObservation = r.Id;
@@ -123,17 +127,23 @@ internal sealed partial class ChildShare : Form
                     {
                         if (!images.Remove(r.Frame ?? "", out var old) || Environment.TickCount64 - old.when > 90000) throw new InvalidOperationException("画面已过期，请重新查看。");
                         images.Clear(); r.Validate(old.shot);
-                        var fresh = await Task.Run(() => ReadChild(false)); old.shot.Check(fresh, r); Bound();
+                        var fresh = await Task.Run(() => ReadChild(r.Control != 0)); old.shot.Check(fresh, r); Bound();
                         await Wire.Send(channel, new Wire.Reply(r.Id, Ready: true), closing.Token);
                         var decision = await Wire.Get<Request>(channel, closing.Token);
                         if (decision.Id != r.Id || decision.Op != "commit") throw new InvalidOperationException("用户已接管，取消动作。");
                         Bound();
-                        if (r.Op == "save_text")
+                        if (r.SavesFile || r.Op == "open_file")
                         {
                             if (!shared || !DesktopFiles.Shared(hello.Desktop) || (testWindow != null &&
-                                (r.Text != "本机桌面文件联调" || !System.Text.RegularExpressions.Regex.IsMatch(r.FileName ?? "", @"\Adesk-check-[a-f0-9]{16}\.txt\z"))))
+                                (r.Op != "save_text" || r.Text != "本机桌面文件联调" || !System.Text.RegularExpressions.Regex.IsMatch(r.FileName ?? "", @"\Adesk-check-[a-f0-9]{16}\.txt\z"))))
                                 throw new InvalidOperationException("当前不能写入共用桌面。");
-                            DesktopFiles.Create(r.FileName, r.Text);
+                            if (r.Op == "open_file") OpenCreated(r.FileName!);
+                            else
+                            {
+                                var bytes = r.Op == "save_office" ? OfficeFiles.Build(r.FileName!,r.Text!) : System.Text.Encoding.UTF8.GetBytes(r.Text!);
+                                DesktopFiles.WriteNew(r.FileName!,bytes);
+                                savedFiles[r.FileName!] = System.Security.Cryptography.SHA256.HashData(bytes);
+                            }
                         }
                         else Deliver(r, old.shot);
                         answer = new(r.Id);
@@ -182,13 +192,14 @@ internal sealed partial class ChildShare : Form
         try { if (AutomationElement.FocusedElement?.Current.IsPassword != false) throw new InvalidOperationException("焦点不可读或属于密码框，请人工操作。"); }
         catch (ElementNotAvailableException) { throw new InvalidOperationException("焦点已变化。"); }
     }
-    Shot ReadChild(bool describe)
+    Shot ReadChild(bool describe, bool selection = false)
     {
         Bound(); var before = Foreground(); Sensitive(); var area = Area;
         using var image = new Bitmap(area.Width, area.Height);
         using (var g = Graphics.FromImage(image)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
         var shot = Shot.Make(image, Identity(before), before.app, describe);
         if (describe) shot = Describe(shot, before, area);
+        if (selection && !ProtectedApp(before.app)) shot = shot with { Selection = ReadSelection(before.window, before.pid, area) };
         if (Foreground() != before) throw new InvalidOperationException("当前窗口发生变化，请重试。");
         Sensitive(); return shot;
     }
@@ -206,11 +217,13 @@ internal sealed partial class ChildShare : Form
             if (f.window != testWindow.Handle || f.pid != Environment.ProcessId) throw new InvalidOperationException("请在子桌面选中联调窗口。");
             testWindow.ValidateInput(r, frame, area);
         }
-        else if (r.Op is "launch" or "switch")
+        else if (r.Op is "launch" or "switch" or "window")
         {
             Bound(); Sensitive();
             if (Identity(Foreground()) != frame.Focus) throw new InvalidOperationException("窗口已变，请重新观察。");
-            if (r.Op == "launch") Launch(r.App!);
+            if (r.Op == "launch" && r.App == "installed") LaunchInstalled(frame.InstalledApps.Single(a => a.Id == r.AppId));
+            else if (r.Op == "launch") Launch(r.App!,r.Url);
+            else if (r.Op == "window") Arrange(frame.Windows.Single(w => w.Id == r.Window), r.Layout!);
             else SwitchTo(frame.Windows.Single(w => w.Id == r.Window));
             return;
         }
@@ -227,7 +240,7 @@ internal sealed partial class ChildShare : Form
         {
             int x = (int)((r.X + 0.5) * area.Width / frame.Width), y = (int)((r.Y + 0.5) * area.Height / frame.Height);
             var at = new Point(x + area.Left, y + area.Top);
-            if (!area.Contains(at) || GetAncestor(WindowFromPoint(at), 2) != f.window) throw new InvalidOperationException("请先由用户选中目标窗口，助手仅操作前台应用。");
+            if (!area.Contains(at) || GetAncestor(WindowFromPoint(at), 2) != f.window) throw new InvalidOperationException("目标不在前台应用内。请先用 desk_switch 切换到目标窗口。");
             MouseEvent(0x8001, (int)((x + 0.5) * 65536 / area.Width), (int)((y + 0.5) * 65536 / area.Height));
             if (r.Op == "drag")
             {

@@ -50,7 +50,7 @@ internal sealed partial class DeskWindow : IMessageFilter
     void TakeOver(string reason = "button")
     {
         if (gate.State != "agent") return;
-        Change("paused", "你已接管。请在主桌面 DeepSeek 原对话发送“继续”。");
+        Change("paused", "你已接管。请回到 DeepSeek Harness 原对话发送“继续”。");
         if (liveCheck) ShowToolbar();
         Track("manualTakeover");
         Track("input:" + reason);

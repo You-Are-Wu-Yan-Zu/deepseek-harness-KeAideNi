@@ -7,12 +7,14 @@ $packageName='@local/aivd-desk'
 function New-DesktopLink {
     try {
         if (!(Test-Path -LiteralPath $ShortcutDirectory -PathType Container)) {throw '未找到桌面目录。'}
+        $oldTarget=if ($state.Source){Join-Path $state.Source "app\$displayName.exe"}
+        try { Set-ChildBrowserLink $ShortcutDirectory $runner $oldTarget }
+        catch { Write-Warning "未能添加「子桌面浏览器」：$($_.Exception.Message)" }
         $linkFile=Join-Path $ShortcutDirectory "$displayName.lnk"
         $shell=New-Object -ComObject WScript.Shell
         $shortcut=$shell.CreateShortcut($linkFile)
         if (Test-Path -LiteralPath $linkFile) {
             if ($shortcut.TargetPath -eq $runner) {return}
-            $oldTarget=if ($state.Source){Join-Path $state.Source "app\$displayName.exe"}
             if ($shortcut.Arguments -or ($shortcut.TargetPath -ne $oldTarget -and
                 ((Test-Path -LiteralPath $shortcut.TargetPath) -or [IO.Path]::GetFileName($shortcut.TargetPath) -ne "$displayName.exe"))) {
                 Write-Warning "已保留其他同名快捷方式，请核对它的目标：$linkFile"

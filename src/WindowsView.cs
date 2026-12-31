@@ -11,6 +11,31 @@ internal sealed class WindowsView : UserControl
     readonly System.Windows.Forms.Timer poll = new() { Interval = 600 };
     bool ready, attempted, failed, connected;
     long connectedAt;
+    public bool AwaitingLogin => connected && !failed && !ready;
+    public sealed record Disconnect(int Client, int? Extended, string Phase)
+    {
+        public bool MayRetry => Phase != "connect" && Extended is not (7 or 8 or 9 or 25 or 26);
+        public string Describe()
+        {
+            string detail = Extended switch
+            {
+                3 => "Windows 因空闲时间过长断开了连接。",
+                4 => "Windows 登录超时。",
+                5 => "其他连接已接入此桌面。",
+                7 or 8 or 9 => "Windows 拒绝了这次连接，请检查本机子会话权限。",
+                25 or 26 => "Windows 正在关机或重启。",
+                _ when Phase == "login" => "Windows 登录尚未完成，连接已断开。",
+                _ when Client == 516 => "本机连接未建立，请检查 Windows 子会话支持。",
+                _ when Extended == 12 => "Windows 已结束这次登录。",
+                _ => "Windows 子桌面连接已断开。"
+            };
+            var hint = !MayRetry ? "请排查后点「重新连接」。" :
+                Phase == "login" ? "准备好后点「重新连接」，出现 Windows 验证时请及时在窗口内完成。" :
+                "点「重新连接」返回子桌面。";
+            return $"{detail}\r\n{hint}\r\n\r\n客户端 {Client}" + (Extended is > 0 ? $" · Windows {Extended}" : "");
+        }
+    }
+    public Disconnect? LastDisconnect { get; private set; }
     public event Action<int>? LoggedOn;
     public event Action<string>? Lost;
     public event Action<string, int?>? Progress;
@@ -22,11 +47,21 @@ internal sealed class WindowsView : UserControl
         Font = new Font("Microsoft YaHei UI", 10f, GraphicsUnit.Point);
         Dock = DockStyle.Fill;
         Controls.Add(client);
-        client.OnDisconnected += (_, e) => { Record("disconnected", e.discReason); Failure($"Windows 连接已断开 · 代码 {e.discReason}" + (e.discReason == 516 ? "。回环连接未建立，请检查 Windows 子会话支持。" : "。")); };
+        client.OnDisconnected += (_, e) =>
+        {
+            if (failed || IsDisposed) return;
+            int? extended = null;
+            try { extended = (int)client.ExtendedDisconnectReason; }
+            catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or AxHost.InvalidActiveXStateException) { }
+            LastDisconnect = new(e.discReason, extended, ready ? "desktop" : connected ? "login" : "connect");
+            Record("disconnected", e.discReason);
+            Record("extendedDisconnect", extended);
+            Failure(LastDisconnect.Describe());
+        };
         client.OnFatalError += (_, e) => { Record("fatal", e.errorCode); Failure($"Windows 连接错误 {e.errorCode}。"); };
         client.OnConnecting += (_, _) => Record("connecting");
-        client.OnConnected += (_, _) => { connected = true; connectedAt = Environment.TickCount64; Record("connected"); Status?.Invoke("Windows 已连接，正在确认本机子桌面…"); };
-        client.OnLoginComplete += (_, _) => { ready = true; Record("loginComplete"); };
+        client.OnConnected += (_, _) => { connected = true; connectedAt = Environment.TickCount64; Record("connected"); Status?.Invoke("如出现 Windows 登录提示，请及时在窗口内完成验证。"); };
+        client.OnLoginComplete += (_, _) => { ready = true; Record("loginComplete"); Status?.Invoke("正在确认本机子桌面…"); };
         poll.Tick += (_, _) =>
         {
             if (failed) return;

@@ -20,7 +20,7 @@ async function mockHost(t,saveImage=async()=>image) {
     if(q.op==='wait')return
     const result=q.op==='check_frame'?{valid:host.valid && q.frame===frame}
       :q.op==='save_text'?{sent:true,step:4,frame,png,width:1,height:1,createdFile:q.fileName,desktopFiles:'shared',desktopContentVerified:true}
-      :['observe','type','zoom'].includes(q.op)?{png,frame,width:1,height:1,sent:q.op==='type'}
+      :['observe','type','zoom'].includes(q.op)?{png,frame,width:1,height:1,sent:q.op==='type',launchableApps:['browser','edge','paint']}
       :{state:q.op==='pause'?'paused':'agent'}
     host.stdout.write(JSON.stringify({id:q.id,ok:true,result})+'\n')
   })
@@ -67,6 +67,28 @@ test('a sent action is not retried on attachment failure',async t=>{
   assert.equal(file.createdFile,'记.md')
   assert.equal(file.step,4)
 })
+test('a desktop conversation can select controls, wait and deliver documents without arbitrary paths',async t=>{
+  const {ask,ops}=await mockHost(t)
+  await ask('observe',{until:'查询完成',timeoutMs:5000})
+  await ask('observe',{read:'selection'})
+  await ask('control',{frame,control:5})
+  await ask('window',{frame,window:2,layout:'right'})
+  await ask('save_office',{frame,fileName:'表.xlsx',text:'编号\t项目\n001\t水果'})
+  await ask('save_office',{frame,fileName:'记.docx',text:'# 标题\n内容'})
+  await ask('open_file',{frame,fileName:'表.xlsx'})
+  assert.equal(ops.at(-1).fileName,'表.xlsx')
+  const count=ops.length
+  for(const args of [{until:' '},{timeoutMs:500},{until:'结果',findApp:'Excel'},{until:'结果',timeoutMs:16000}])
+    await assert.rejects(ask('observe',args))
+  for(const fileName of ['产品.xlsm','表.csv','..\\其它.xlsx','LPT1.docx','foo.js.docx'])
+    await assert.rejects(ask('save_office',{frame,fileName,text:'example'}))
+  await assert.rejects(ask('save_text',{frame,fileName:'文档.docx',text:'文字'}))
+  await assert.rejects(ask('save_office',{frame,fileName:'宽.xlsx',text:'x\t'.repeat(64)}))
+  await assert.rejects(ask('open_file',{frame,fileName:'../本机.txt'}))
+  await assert.rejects(ask('control',{frame,control:0}))
+  await assert.rejects(ask('window',{frame,window:1,layout:'close'}))
+  assert.equal(ops.length,count)
+})
 
 test('cancelling a wait ignores the late reply and leaves the window open',async t=>{
   const {ask,ops,host}=await mockHost(t)
@@ -95,4 +117,27 @@ test('explicit resume messages and validation boundaries',async t=>{
   await assert.rejects(ask('type',{frame,text:'a'.repeat(2001)}),/长度/)
   await assert.rejects(ask('type',{frame,text:'验‍证码'}),/敏感/)
   await assert.rejects(ask('zoom',{frame,x:3,y:0,width:1,height:5,detail:'other'}),/参数/)
+})
+
+test('browser, delayed observation and installed app lookup stay within the child tool contract',async t=>{
+  const {ask,ops}=await mockHost(t)
+  await ask('observe',{findApp:'画图',delayMs:900})
+  assert.equal(ops.find(q=>q.op==='observe').findApp,'画图')
+  assert.deepEqual((await ask('observe',{findApp:'浏览器'})).directApps,['browser','edge'])
+  assert.deepEqual((await ask('observe',{findApp:'Edge'})).directApps,['edge'])
+  assert.deepEqual((await ask('observe',{findApp:'Chrome'})).directApps,[])
+  for(const app of ['edge','chrome','browser']){
+    await ask('launch',{frame,app,url:'https://example.org/@group?q=中文'})
+    assert.equal(ops.at(-1).app,app)
+  }
+  await ask('launch',{frame,app:'installed',appId:3})
+  await ask('switch',{frame,window:75})
+  const sent=ops.length
+  for(const url of ['file:///C:/sample','javascript:void(0)','--new-window','https://user@example.org','http://','https://example.org\n--other'])
+    await assert.rejects(ask('launch',{frame,app:'edge',url}),/参数/)
+  for(const args of [{app:'notepad',url:'https://example.org'},{app:'installed'},{app:'edge',appId:9},{app:'installed',appId:0}])
+    await assert.rejects(ask('launch',{frame,...args}),/参数|appId/)
+  await assert.rejects(ask('observe',{delayMs:10001}),/参数/)
+  await assert.rejects(ask('observe',{findApp:'C:\\Apps'}),/参数/)
+  assert.equal(ops.length,sent)
 })

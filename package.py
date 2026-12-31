@@ -12,7 +12,7 @@ output.mkdir(exist_ok=True)
 archive = output / f"deepseek-harness-KeAideNi-{version}-Windows-x64.zip"
 files = [
     "README.md", "package.json", "index.js", "icon.svg", "cordis.patch.yml",
-    "locale/zh.json", "locale/en.json", "安装到DeepSeek.cmd", "运行自检.cmd",
+    "locale/zh.json", "locale/en.json", "安装到DeepSeek.cmd", "运行自检.cmd", "修复子桌面显示.cmd",
     "Install.ps1", "Check.ps1", "Installation.ps1", "app/AxMSTSCLib.dll", "app/MSTSCLib.dll",
     *(f"app/{name}.{suffix}" for suffix in ("exe", "dll", "deps.json", "runtimeconfig.json")),
 ]
