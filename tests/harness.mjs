@@ -85,8 +85,31 @@ try {
     const remove=ctx.tools.register({name:'computer_screenshot',description:'isolation sentinel',
       parameters:{type:'object',properties:{},additionalProperties:false},output:{schema:{type:'object'},render:()=>[]},execute(){throw Error('unreachable')}})
     const task='检查本机子桌面授权前的工具范围'
+    // desk_open now stays pending through sign-in. Inspect progress with
+    // desk_status and pause before the test attempts a second task.
+    async function openToPairing(task,who=agent) {
+      if(process.argv.includes('--occupied'))return ask('open',{task},who)
+      const opened=ask('open',{task},who)
+      let settled=false
+      opened.then(()=>{settled=true},()=>{settled=true})
+      for(let i=0;i<250;i++){
+        await delay(400)
+        if(settled)return await opened
+        const s=await ask('status',{},who)
+        if(s.pairing){
+          assert.equal(s.state,'waiting')
+          assert.equal((await ask('pause',{},who)).state,'paused')
+          assert.equal((await opened).state,'paused')
+          await delay(70)
+          events.push({type:'user/message',time:Date.now(),data:{source:{kind:'user'},role:'user',content:[{type:'text',text:'继续'}]}})
+          return ask('resume',{},who)
+        }
+      }
+      throw Error('Timed out before the desktop was ready')
+    }
+    other.session={snapshotEvents:()=>events}
     claim('虚拟桌面：检查工具范围',3)
-    let s=await ask('open',{task})
+    let s=await openToPairing(task)
     assert.equal(s.task,task)
     ctx.emit('session/event',agent.session,{type:'turn/end',data:{turn:3}})
     assert.ok(!ctx.tools.get('cua_run_code',agent))
@@ -132,7 +155,7 @@ try {
     assert.ok(!done.taskOpen && !done.pairing)
     assert.ok(ctx.tools.get('computer_screenshot',agent))
     assert.ok(ctx.tools.get('cua_run_code',agent))
-    const again=await ask('open',{task:'第二项任务：重新等待共享'})
+    const again=await openToPairing('第二项任务：重新等待共享')
     assert.ok(again.taskOpen && !again.continuous && !again.step)
     assert.ok(!ctx.tools.get('computer_screenshot',agent))
     if(!process.argv.includes('--occupied')){
@@ -154,7 +177,7 @@ try {
     assert.equal((await ask('status',{},other)).state,'closed')
     assert.ok(ctx.tools.get('computer_screenshot',other))
     if(!process.argv.includes('--occupied')){
-      let next=await ask('open',{task:'新对话重新连接，不共享'},other)
+      let next=await openToPairing('新对话重新连接，不共享',other)
       for(let i=0;i<250&&next.connection==='connecting';i++){await delay(400);next=await ask('status',{},other)}
       assert.equal(next.connection,'connected',next.next)
       assert.ok(next.pairing && next.state==='waiting')

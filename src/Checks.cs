@@ -87,10 +87,10 @@ internal sealed partial class DeskWindow
         }
         // Send only in-process messages to the isolated view. Keep the user's
         // real cursor, active session and desktop untouched.
-        void Input(Control target, int kind, int x, int y)
+        bool Input(Control target, int kind, int x, int y)
         {
             var message = Message.Create(target.Handle, kind, 0, (y << 16) | x);
-            form.PreFilterMessage(ref message);
+            return form.PreFilterMessage(ref message);
         }
         form.Change("agent", "Test");
         var pending = form.life.Token;
@@ -102,10 +102,30 @@ internal sealed partial class DeskWindow
         Input(form.header, 0x201, 4, 4); // header is not the desktop
         form.gate.Current(new Request("test", "zoom", frame));
         if (pending.IsCancellationRequested) throw new Exception("Hover interrupted a task");
+        foreach (bool maximize in new[] { false,true })
+        {
+            if (maximize) form.ToggleMaximize();
+            Rectangle prior=form.Bounds;
+            form.EnterPreview();
+            FullView(form,view);
+            if (!form.inPreview || form.Width >= prior.Width || !form.TopMost || form.header.Visible)
+                throw new Exception("Preview did not shrink the client area");
+            if (!Input(view,0x201,55,45) || form.inPreview || form.TopMost || form.Bounds!=prior ||
+                form.gate.State!="agent" || pending.IsCancellationRequested)
+                throw new Exception("Expanding preview interrupted control, forwarded input, or changed the restored bounds");
+            form.gate.Current(new Request("test","zoom",frame));
+            FullView(form,view);
+            if (maximize) form.ToggleMaximize();
+        }
         Input(view, 0x201, 250, 180);
         if (!pending.IsCancellationRequested || form.gate.State != "paused" || form.watching)
             throw new Exception("Click did not transfer control");
-        Console.WriteLine("{\"activeX\":true,\"childOnly\":true,\"connected\":false,\"singleWindow\":true,\"hoverContinues\":true,\"clickPauses\":true,\"fullWindow\":true,\"floatingControls\":true}");
+        form.Change("agent","test");
+        form.EnterPreview();
+        form.Change("human","test");
+        if (!Input(view,0x201,50,50) || form.inPreview || form.watching || form.gate.State!="human")
+            throw new Exception("Preview did not keep human control after handback");
+        Console.WriteLine("{\"activeX\":true,\"childOnly\":true,\"connected\":false,\"singleWindow\":true,\"hoverContinues\":true,\"previewClickExpands\":true,\"clickPauses\":true,\"fullWindow\":true,\"floatingControls\":true}");
     }
     public static void VerifyControls()
     {
@@ -144,6 +164,7 @@ internal sealed partial class DeskWindow
         VerifyFrames(ShouldBlock);
         VerifyTasks(ShouldBlock);
         VerifyReconnect(ShouldBlock);
+        VerifyRememberedConversation();
         w.Change("agent", "Test");
         var token = w.gate.Issue(shot);
         w.Change("human", "Test"); ShouldBlock(w.gate.RequireAgent);
@@ -163,6 +184,24 @@ internal sealed partial class DeskWindow
         if (!DesktopFiles.Valid("会议纪要.txt", "第一行\n第二行") || DesktopFiles.Valid("..\\test.txt", "content") || DesktopFiles.Valid("NUL.txt", "content")) throw new Exception("Desktop file validation failed");
         w.ReleaseShare("stopped", "end"); ShouldBlock(() => w.gate.Set("agent"));
         Console.WriteLine("PASS: takeover / stale frame and message denied / idle expiry / pending cancellation / desktop files / stop");
+    }
+    static void VerifyRememberedConversation()
+    {
+        var key=Guid.NewGuid().ToString("D");
+        const long now=1000000, ended=990000;
+        var initial=new Wire.Hello(3,false,"abcdef01","初次任务","desktop",false,key,900000,1234);
+        var next=initial with { Task="下次任务", RequestedAt=now-1 };
+        if (!next.Matches(initial,ended,now))
+            throw new Exception("An opted-in conversation could not return");
+        Wire.Hello[] deny=[
+            next with { Conversation=null }, next with { Conversation=Guid.NewGuid().ToString("D") },
+            next with { Owner="other" },next with { Session=4 }, next with { CheckOnly=true },
+            next with { Clipboard=true },next with { Desktop="different" }, next with { RequestedAt=0 },
+            next with { RequestedAt=ended }, next with { RequestedAt=now+1 }, next with { HarnessPid=1235 }
+        ];
+        if (deny.Any(h=>h.Matches(initial,ended,now)) || next.Matches(initial with {CheckOnly=true},ended,now) ||
+            next.Matches(initial,ended,now+300000) || next.Matches(next,ended,now))
+            throw new Exception("An unrelated or stale request matched a remembered conversation");
     }
     static void VerifyReconnect(Action<Action> block)
     {
@@ -223,6 +262,28 @@ internal sealed partial class DeskWindow
         if (OfficeFiles.Valid("报表.xlsx","x"+new string('\t',64)) || OfficeFiles.Valid("报表.docx","\x01") ||
             OfficeFiles.Valid("..\\其它.xlsx","a") || OfficeFiles.Valid("旧.xlsm","a") ||
             OfficeFiles.Valid("NUL.docx","x")) throw new Exception("Invalid Office input");
+        const string source="数量\t单价\t小计\n3\t18.9\t=A2*B2\n7\t8.5\t=A3*B3\n=SUM(A2:A3)\t\t=SUM(C2:C3)";
+        var calculated=OfficeFiles.Build("计算.xlsx",source,"calculate","B,C");
+        if (!calculated.SequenceEqual(OfficeFiles.Build("计算.xlsx",source,"calculate","B,C")))
+            throw new Exception("Calculated workbook verification is unstable");
+        using (var zip=new System.IO.Compression.ZipArchive(new MemoryStream(calculated)))
+        {
+            using var stream=zip.GetEntry("xl/worksheets/sheet1.xml")!.Open();
+            var doc=System.Xml.Linq.XDocument.Load(stream);
+            var ns=doc.Root!.Name.Namespace;
+            var cells=doc.Descendants(ns+"c").ToDictionary(c=>c.Attribute("r")!.Value);
+            if (cells["C4"].Element(ns+"f")?.Value!="SUM(C2:C3)" ||
+                (decimal?)cells["C4"].Element(ns+"v")!=116.2m ||
+                (decimal?)cells["A4"].Element(ns+"v")!=10 ||
+                cells["C2"].Attribute("s")?.Value!="2" || cells["A1"].Attribute("s")?.Value!="1" ||
+                zip.GetEntry("xl/styles.xml")==null)
+                throw new Exception("Computed totals or styles missing");
+        }
+        foreach (var invalid in new[]{"=A2/C2","=A9+B2","=A2/B2","=SUM(A2:B2)","=SUM(A1:A2)","=SUM(A2:A1)",
+                "=SUM(A2:A9999)","=HYPERLINK(\"example\")","=Sheet2!A1","=[other.xlsx]Sheet1!A1","=A2+1"})
+            block(()=>OfficeFiles.Build("拒绝.xlsx","数量\t单价\t结果\n1\t0\t"+invalid,"calculate"));
+        block(()=>OfficeFiles.Build("拒绝.docx",source,"calculate"));
+        block(()=>OfficeFiles.Build("拒绝.xlsx",source,"calculate","E"));
         foreach (var file in new [] {"报表.xlsx","会议.docx"})
         {
             const string text="编号\t结果\n001\t19\n002\t=1+1\n003\t中文 <&>";

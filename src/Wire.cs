@@ -10,8 +10,16 @@ internal static class Wire
 {
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
-    public static string Name(int child) => "AivdDesk.local.v6." + child;
-    public record Hello(int Session, bool CheckOnly, string Owner, string? Task, string Desktop, bool Clipboard);
+    public static string Name(int child) => "AivdDesk.local.v7." + child;
+    public record Hello(int Session, bool CheckOnly, string Owner, string? Task, string Desktop, bool Clipboard,
+        string? Conversation, long RequestedAt, int HarnessPid)
+    {
+        public bool MayRemember => !CheckOnly && HarnessPid>0 && Guid.TryParseExact(Conversation,"D",out var key) && key!=Guid.Empty;
+        public bool Matches(Hello previous, long since, long now) =>
+            MayRemember && previous.MayRemember && Conversation == previous.Conversation && Owner == previous.Owner &&
+            Session == previous.Session && HarnessPid == previous.HarnessPid && Desktop == previous.Desktop && Clipboard == previous.Clipboard &&
+            RequestedAt > since && RequestedAt > previous.RequestedAt && RequestedAt <= now && now - RequestedAt <= 300000;
+    }
     public static void Verify(PipeStream pipe, int expectedSession)
     {
         int pid;
@@ -35,10 +43,13 @@ internal static class Wire
         byte[] data = new byte[length]; await stream.ReadExactlyAsync(data, ct);
         return JsonSerializer.Deserialize<T>(data, Program.Json) ?? throw new IOException("无效消息。");
     }
-    public record Reply(string Id, string? Error = null, Shot? Image = null, bool SharedDesktop = false, bool Ready = false);
+    public record Reply(string Id, string? Error = null, Shot? Image = null, bool SharedDesktop = false, bool Ready = false,
+        bool Remembered = false, bool Reused = false);
 }
-internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sharedDesktop) : IDisposable
+internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sharedDesktop, bool remember, bool reused) : IDisposable
 {
+    public bool Remembered => remember;
+    public bool Reused => reused;
     readonly SemaphoreSlim io = new(1, 1);
     readonly DesktopFiles? files = sharedDesktop ? new() : null;
     public string FilesStatus => sharedDesktop ? "shared" : "different";
@@ -46,18 +57,19 @@ internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sh
     public string Label => $"Windows  ·  子会话 {id}";
     public string[] Actions => ["click", "control", "type", "scroll", "key", "move", "drag", "switch", "window", "launch", "zoom",
         ..sharedDesktop ? new[] { "save_text", "save_office", "open_file" } : Array.Empty<string>()];
-    public static async Task<SharedChild> Wait(int id, bool checkOnly, string owner, string? goal, bool clipboard, CancellationToken ct)
+    public static async Task<SharedChild> Wait(int id, bool checkOnly, string owner, string? goal, bool clipboard,
+        string? conversation, long requestedAt, int harnessPid, CancellationToken ct)
     {
         SystemDesk.Check(id);
         var p = new NamedPipeServerStream(Wire.Name(id), PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly | PipeOptions.FirstPipeInstance);
         try
         {
             await p.WaitForConnectionAsync(ct); Wire.Verify(p, id); SystemDesk.Check(id);
-            await Wire.Send(p, new Wire.Hello(id, checkOnly, owner, goal, DesktopFiles.Location, clipboard), ct);
+            await Wire.Send(p, new Wire.Hello(id, checkOnly, owner, goal, DesktopFiles.Location, clipboard, conversation, requestedAt, harnessPid), ct);
             var response = await Wire.Get<Wire.Reply>(p, ct);
             if (response.Id != "consent") throw new IOException("对端没有确认共享。");
             SystemDesk.Check(id);
-            return new SharedChild(id, p, response.SharedDesktop);
+            return new SharedChild(id, p, response.SharedDesktop, response.Remembered, response.Reused);
         }
         catch { p.Dispose(); throw; }
     }
@@ -91,6 +103,7 @@ internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sh
         return reply;
     }
     public Task Ping(CancellationToken ct) => Round(new Request(Guid.NewGuid().ToString("N"), "ping"), ct);
+    public Task StandBy(CancellationToken ct) => Round(new Request(Guid.NewGuid().ToString("N"), "standby"), ct);
     public async Task<Shot> Observe(CancellationToken ct, string? findApp = null, string? read = null) =>
         (await Round(new Request(Guid.NewGuid().ToString("N"), "observe", FindApp:findApp, Read:read), ct)).Image ?? throw new IOException("没有画面。");
     public async Task<Shot> Zoom(Request request, Shot shot, CancellationToken ct) =>

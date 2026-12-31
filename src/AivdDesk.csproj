@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0-windows</TargetFramework>
-    <Version>0.9.4</Version>
+    <Version>0.9.5</Version>
     <RootNamespace>AivdDesk</RootNamespace>
     <AssemblyName>屏幕面前可爱的你记得开心一点</AssemblyName>
     <AssemblyTitle>$(AssemblyName)</AssemblyTitle>

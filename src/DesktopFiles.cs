@@ -60,23 +60,18 @@ internal sealed class DesktopFiles : IDisposable
     }
     // Used by the console only after its paired child confirms CreateNew.
     // Return a comparison, never the path or the bytes of a desktop file.
-    public static bool MatchesCreated(string? name, string? text)
-    {
-        if (!Valid(name, text) || string.IsNullOrEmpty(Location)) return false;
-        return MatchesBytes(name!,Encoding.UTF8.GetBytes(text!));
-    }
-    internal static bool MatchesBytes(string name,byte[] expected)
+    internal static bool MatchesDigest(string name,byte[] expected)
     {
         if (string.IsNullOrEmpty(Location) || !(Valid(name,"x") || OfficeFiles.ValidName(name))) return false;
         try
         {
             string path = Path.Combine(Location, name!);
             if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return false;
-            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (input.Length != expected.Length) return false;
-            byte[] actual = new byte[expected.Length];
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite|FileShare.Delete);
+            if (input.Length>2*1024*1024) return false;
+            byte[] actual = new byte[input.Length];
             input.ReadExactly(actual);
-            return actual.AsSpan().SequenceEqual(expected);
+            return input.ReadByte()==-1 && System.Security.Cryptography.SHA256.HashData(actual).AsSpan().SequenceEqual(expected);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }

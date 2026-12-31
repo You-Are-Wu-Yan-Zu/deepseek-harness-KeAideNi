@@ -24,7 +24,30 @@ internal sealed partial class DeskWindow : IMessageFilter
     }
     public bool PreFilterMessage(ref Message m)
     {
-        if (!watching || quitting || gate.State != "agent") return false;
+        if (!watching || quitting) return false;
+        if (inPreview)
+        {
+            // The RDP control is disabled in preview, including after handback.
+            // Consume the activation press here before enabling the full view.
+            bool inside = m.HWnd == surface.Handle || IsChild(surface.Handle,m.HWnd) || m.HWnd == Handle;
+            if (!inside) return false;
+            if (m.Msg is 0x201 or 0x204 or 0x207 or 0x20B or 0x246 or 0x240)
+            {
+                LeavePreview();
+                return true;
+            }
+            if (m.Msg is 0x20A or 0x20E) return true;
+            if (m.Msg is 0x100 or 0x104)
+            {
+                if ((int)m.WParam == (int)Keys.F12 && ModifierKeys == (Keys.Control | Keys.Shift)) Halt();
+                else if ((int)m.WParam == (int)Keys.Escape) { LeavePreview(); TakeOver("keyboard"); }
+                else if ((int)m.WParam == (int)Keys.Enter) LeavePreview();
+                else if ((int)m.WParam == (int)Keys.F4 && ModifierKeys == Keys.Alt) return false;
+                return true;
+            }
+            return false;
+        }
+        if (gate.State != "agent") return false;
         // Button presses go to the view or its disabled RDP control's parent.
         // Moving, entering or hovering over the view never requests control.
         if (m.Msg is 0x201 or 0x204 or 0x207 or 0x20B or 0x246 or 0x240)

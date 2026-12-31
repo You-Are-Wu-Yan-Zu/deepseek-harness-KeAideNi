@@ -20,7 +20,7 @@ internal sealed partial class DeskWindow
         ForeColor = Color.White, Width = 296, Height = 32, Margin = new Padding(2),
         Font = PaintKit.Font(14), TextAlign = ContentAlignment.MiddleCenter, Visible = false
     };
-    readonly Button shrink = Btn("─", Ink, 36), expand = Btn("□", Ink, 36),
+    readonly Button preview = Btn("小窗", Ink, 54), shrink = Btn("─", Ink, 36), expand = Btn("□", Ink, 36),
         resize = Btn("↘", Ink, 36), exit = Btn("×", Ink, 36);
     readonly ToolTip hints = new();
     readonly System.Windows.Forms.Timer toolbarTimer = new() { Interval = 90 };
@@ -38,7 +38,9 @@ internal sealed partial class DeskWindow
     }
     void SetUpToolbar()
     {
-        header.Controls.AddRange([grip, loginHint, retry, start, take, stop, settings, shrink, expand, resize, exit]);
+        header.Controls.AddRange([grip, loginHint, retry, start, take, stop, settings, preview, shrink, expand, resize, exit]);
+        hints.SetToolTip(preview, "右上角预览 · 单击小窗只放大，不接管");
+        preview.Click += (_, _) => EnterPreview();
         hints.SetToolTip(settings, "分辨率与剪贴板 · 打开设置将暂停 DeepSeek Harness");
         settings.Click += (_, _) => ConfigureView();
         Controls.Add(header);
@@ -54,7 +56,7 @@ internal sealed partial class DeskWindow
         resize.Cursor = Cursors.SizeNWSE;
         shrink.Click += (_, _) => WindowState = FormWindowState.Minimized;
         expand.Click += (_, _) => ToggleMaximize();
-        exit.Click += (_, _) => Halt();
+        exit.Click += (_, _) => Close();
         grip.MouseDown += (_, e) =>
         {
             if (e.Button != MouseButtons.Left) return;
@@ -88,6 +90,37 @@ internal sealed partial class DeskWindow
         WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
         PositionToolbar();
     }
+    bool inPreview, wasMaximized, wasTopMost;
+    Rectangle beforePreview;
+    Size originalMinimum;
+    void EnterPreview()
+    {
+        if (inPreview || liveCheck || gate.State!="agent" || windows==null ||
+            connectionFailed || WindowState==FormWindowState.Minimized) return;
+        var area=Screen.FromControl(this).WorkingArea;
+        wasMaximized=WindowState==FormWindowState.Maximized;
+        wasTopMost=TopMost;
+        if (wasMaximized) WindowState=FormWindowState.Normal;
+        originalMinimum=MinimumSize;
+        beforePreview=Bounds;
+        inPreview=true; header.Hide();
+        int gap=LogicalToDeviceUnits(14);
+        int width=Math.Min(area.Width/3,LogicalToDeviceUnits(310));
+        int height=width*view.Height/view.Width;
+        MinimumSize=Size.Empty;
+        Bounds=new Rectangle(area.Right-gap-width,area.Top+gap,width,height);
+        TopMost=true;
+    }
+    void LeavePreview()
+    {
+        if (!inPreview) return;
+        inPreview=false;
+        TopMost=wasTopMost;
+        MinimumSize=originalMinimum;
+        Bounds=beforePreview;
+        if (wasMaximized) ToggleMaximize();
+        if (gate.State=="human") { WatchInput(false); windows?.Protect(false); }
+    }
     void PositionToolbar()
     {
         bool maximized = WindowState == FormWindowState.Maximized;
@@ -104,7 +137,7 @@ internal sealed partial class DeskWindow
     }
     void UpdateToolbar()
     {
-        if (quitting || !Visible || WindowState == FormWindowState.Minimized) return;
+        if (quitting || inPreview || !Visible || WindowState == FormWindowState.Minimized) return;
         long now = Environment.TickCount64;
         var screenAt = Cursor.Position;
         var at = PointToClient(screenAt);

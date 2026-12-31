@@ -51,7 +51,7 @@ test('Windows child-only initialization and control revocation without logging i
   }
   const state=JSON.parse(probe('--check-windows'))
   assert.ok(state.activeX && state.childOnly && state.singleWindow && !state.connected)
-  assert.ok(state.hoverContinues && state.clickPauses)
+  assert.ok(state.hoverContinues && state.previewClickExpands && state.clickPauses)
   assert.ok(state.fullWindow && state.floatingControls)
   assert.match(probe('--check-controls'),/PASS/)
   const info=JSON.parse(probe('--health'))

@@ -11,7 +11,11 @@ internal sealed partial class ChildShare : Form
     readonly CancellationTokenSource closing = new();
     readonly Label notice = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Text = "正在确认本机协作窗口…", ForeColor = Color.White };
     readonly Button end = new() { Text = "停止共享", Width = 88, FlatStyle = FlatStyle.Flat, Dock = DockStyle.Right, BackColor = PaintKit.Red, ForeColor = Color.White };
-    readonly NamedPipeClientStream channel = new(".", Wire.Name(SystemDesk.Here), PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    static NamedPipeClientStream NewChannel() =>
+        new(".", Wire.Name(SystemDesk.Here), PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    NamedPipeClientStream channel = NewChannel();
+    Wire.Hello? remembered;
+    long parkedAt;
     readonly Dictionary<string, (Shot shot, long when)> images = new();
     readonly Dictionary<string,byte[]> savedFiles = new(StringComparer.OrdinalIgnoreCase);
     bool consent; string? lastObservation;
@@ -34,7 +38,7 @@ internal sealed partial class ChildShare : Form
         if (!consent || closing.IsCancellationRequested || SystemDesk.Here == SystemDesk.ConsoleId || !SystemDesk.Active(SystemDesk.Here) || !SystemDesk.Active(SystemDesk.ConsoleId)) throw new IOException("共享连接已失效。");
         Wire.Verify(channel, SystemDesk.ConsoleId);
     }
-    async Task<bool> Confirm(string message)
+    async Task<bool> Confirm(string message, Wire.Hello hello)
     {
         using var dialog = new Form
         {
@@ -47,7 +51,10 @@ internal sealed partial class ChildShare : Form
             ReadOnly = true, Multiline = true, TabStop = false, ScrollBars = ScrollBars.Vertical, Bounds = new(22,20,475,327) };
         var no = new Button { Text = "否", DialogResult = DialogResult.No, Bounds = new(301,360,90,35), TabIndex = 0 };
         var yes = new Button { Text = "是", DialogResult = DialogResult.Yes, Bounds = new(401,360,90,35), TabIndex = 1 };
-        dialog.Controls.AddRange([no,yes,text]);
+        var remember = new Button { Text = "记住此对话", DialogResult = DialogResult.Retry,
+            Bounds = new(21,360,210,35), Visible = hello.MayRemember, TabIndex = 2 };
+        if (hello.MayRemember) yes.Text = "仅此窗口";
+        dialog.Controls.AddRange([no,yes,remember,text]);
         dialog.CancelButton = no; dialog.AcceptButton = no;
         using var pending = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
         // There is no host traffic before consent. Closing the listener on
@@ -64,104 +71,165 @@ internal sealed partial class ChildShare : Form
         dialog.Shown += (_,_) => { no.Focus(); watching = WatchHost(); };
         var answer = dialog.ShowDialog(this);
         pending.Cancel();
-        return watching != null && await watching && answer == DialogResult.Yes && !closing.IsCancellationRequested;
+        if (watching == null || !await watching || closing.IsCancellationRequested) return false;
+        if (answer == DialogResult.Retry && hello.MayRemember) { remembered=hello with { Task=null }; return true; }
+        return answer == DialogResult.Yes;
     }
     async Task Loop()
     {
         try
         {
-            Trace("waitingForHost");
-            await channel.ConnectAsync(15000, closing.Token); Trace("pipeConnected"); Wire.Verify(channel, SystemDesk.ConsoleId);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
-            timeout.CancelAfter(5000);
-            var hello = await Wire.Get<Wire.Hello>(channel, timeout.Token);
-            Trace("hostVerified");
-            if (hello.Session != SystemDesk.Here || !SystemDesk.OnDefaultDesktop) throw new IOException("未确认子桌面。");
-            bool shared = DesktopFiles.Shared(hello.Desktop);
-            string help = hello.CheckOnly ? "本机联调：专用输入窗口、自动接管和临时桌面文本验证。画面在本机处理。" :
-                $"DeepSeek Harness 对话 …{hello.Owner}\n当前任务：{hello.Task ?? "本机桌面操作"}\n\n由此对话直接操作应用和文件，无需逐步批准。子桌面截图、窗口标题、可见控件及选中文字可能发给模型。";
-            string files = shared ? "两个桌面共用同一份桌面文件。" : "两个桌面目录不同，未启用共用文件。";
-            if (hello.Clipboard) files += "\n已请求共用剪贴板，子桌面应用可能粘贴主桌面内容。";
-            if (!await Confirm($"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n移动鼠标不会暂停。点击、滚动、触摸或按键可接管，在原对话说“继续”恢复。关闭窗口即结束共享。\n\n允许 DeepSeek Harness 接手子桌面？")) return;
-            using var watcher = shared ? new DesktopFiles() : null;
-            consent = true; Bound(); Trace("shared"); notice.Text = "DeepSeek Harness · 已连接";
-            if (!hello.CheckOnly) DesktopLayout.Fit();
-            // Keep the local stop control available from the child taskbar,
-            // without obscuring the upper-left corner of the desktop.
-            TopMost = false;
-            WindowState = FormWindowState.Minimized;
-            if (hello.CheckOnly)
+            do
             {
-                testWindow = new LiveTarget();
-                testWindow.FormClosed += (_, _) => { if (!closing.IsCancellationRequested) Close(); };
-                testWindow.Show(); await Task.Delay(350, closing.Token);
-            }
-            await Wire.Send(channel, new Wire.Reply("consent", SharedDesktop: shared), closing.Token);
-            while (!closing.Token.IsCancellationRequested)
-            {
-                var r = await Wire.Get<Request>(channel, closing.Token, 256 * 1024); Bound();
-                Wire.Reply answer;
-                try
-                {
-                    if (r.Op == "ping") answer = new(r.Id);
-                    else if (r.Op == "observe")
-                    {
-                        var apps = r.FindApp != null && testWindow == null ? SearchApps(r.FindApp) : Array.Empty<InstalledApp>();
-                        var shot = await Task.Run(() => ReadChild(true, r.Read == "selection" && testWindow == null)); Bound();
-                        shot = shot with { InstalledApps = apps };
-                        if (testWindow != null) shot = shot with { Target = testWindow.Describe(shot, Area) };
-                        foreach (string k in images.Where(x => Environment.TickCount64 - x.Value.when > 90000).Select(x => x.Key).ToArray()) images.Remove(k);
-                        images.Remove(lastObservation ?? ""); lastObservation = r.Id;
-                        images.Add(r.Id, (shot, Environment.TickCount64));
-                        answer = new(r.Id, Image: shot with { Focus = r.Id });
-                    }
-                    else if (r.Op == "zoom" && r.Detail == "native")
-                    {
-                        if (!images.TryGetValue(r.Frame ?? "", out var saved) || Environment.TickCount64 - saved.when > 90000)
-                            throw new InvalidOperationException("原图已过期，请重新观察。");
-                        var part = await Task.Run(() => saved.shot.NativeCrop(r));
-                        Bound();
-                        answer = new(r.Id, Image: part);
-                    }
-                    else
-                    {
-                        if (!images.Remove(r.Frame ?? "", out var old) || Environment.TickCount64 - old.when > 90000) throw new InvalidOperationException("画面已过期，请重新查看。");
-                        images.Clear(); r.Validate(old.shot);
-                        var fresh = await Task.Run(() => ReadChild(r.Control != 0)); old.shot.Check(fresh, r); Bound();
-                        await Wire.Send(channel, new Wire.Reply(r.Id, Ready: true), closing.Token);
-                        var decision = await Wire.Get<Request>(channel, closing.Token);
-                        if (decision.Id != r.Id || decision.Op != "commit") throw new InvalidOperationException("用户已接管，取消动作。");
-                        Bound();
-                        if (r.SavesFile || r.Op == "open_file")
-                        {
-                            if (!shared || !DesktopFiles.Shared(hello.Desktop) || (testWindow != null &&
-                                (r.Op != "save_text" || r.Text != "本机桌面文件联调" || !System.Text.RegularExpressions.Regex.IsMatch(r.FileName ?? "", @"\Adesk-check-[a-f0-9]{16}\.txt\z"))))
-                                throw new InvalidOperationException("当前不能写入共用桌面。");
-                            if (r.Op == "open_file") OpenCreated(r.FileName!);
-                            else
-                            {
-                                var bytes = r.Op == "save_office" ? OfficeFiles.Build(r.FileName!,r.Text!) : System.Text.Encoding.UTF8.GetBytes(r.Text!);
-                                DesktopFiles.WriteNew(r.FileName!,bytes);
-                                savedFiles[r.FileName!] = System.Security.Cryptography.SHA256.HashData(bytes);
-                            }
-                        }
-                        else Deliver(r, old.shot);
-                        answer = new(r.Id);
-                    }
-                }
-                catch (InvalidOperationException ex) { answer = new(r.Id, ex.Message); }
-                catch (Exception ex) when (ex is ElementNotAvailableException or ExternalException or ArgumentException or InvalidDataException)
-                {
-                    answer = new(r.Id, "当前画面或焦点暂时不可用。请重新观察并核对结果，不要重复动作。");
-                }
-                await Wire.Send(channel, answer, closing.Token);
-            }
+                await Serve();
+                consent=false;
+                channel.Dispose();
+                images.Clear(); savedFiles.Clear(); lastObservation=null;
+                if (remembered==null || parkedAt==0 || closing.IsCancellationRequested) break;
+                notice.Text="已交还 · 等待原对话的新任务";
+                channel=NewChannel();
+            } while (!closing.IsCancellationRequested);
         }
-        catch (Exception ex) when (!closing.IsCancellationRequested) { Trace(ex.GetType().Name, ex.HResult); notice.Text = "已断开"; if (!consent || ex is not EndOfStreamException) MessageBox.Show(this, "共享已停止。请在 Harness 调用 desk_open，等窗口提示确认共享。\n" + ex.Message, Program.DisplayName); }
+        catch (Exception ex) when (!closing.IsCancellationRequested)
+        {
+            Trace(ex.GetType().Name, ex.HResult); notice.Text = "已断开";
+            if (parkedAt==0 && (!consent || ex is not EndOfStreamException))
+                MessageBox.Show(this, "共享已停止。请从 DeepSeek Harness 的对话发起虚拟桌面任务。\n" + ex.Message, Program.DisplayName);
+        }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (IOException) { }
         finally { if (!IsDisposed) Close(); }
+    }
+    async Task Serve()
+    {
+        Trace("waitingForHost");
+        if (parkedAt!=0)
+        {
+            // This process is only a lifetime bound. It cannot grant access.
+            // The fresh message and matching opt-in are verified separately.
+            using var owner=Process.GetProcessById(remembered!.HarnessPid);
+            if (owner.SessionId!=SystemDesk.ConsoleId) { remembered=null; return; }
+            long expires=Environment.TickCount64+30*60*1000;
+            while (true)
+            {
+                await Task.Delay(1100,closing.Token);
+                if (owner.HasExited || Environment.TickCount64>=expires || owner.SessionId!=SystemDesk.ConsoleId)
+                {
+                    remembered=null;
+                    return;
+                }
+                if (!SystemDesk.Active(SystemDesk.Here)) continue;
+                try { await channel.ConnectAsync(600,closing.Token); break; }
+                catch (TimeoutException) { channel.Dispose(); channel=NewChannel(); }
+            }
+            closing.Token.ThrowIfCancellationRequested();
+        }
+        else await channel.ConnectAsync(15000, closing.Token);
+        Trace("pipeConnected"); Wire.Verify(channel, SystemDesk.ConsoleId);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+        timeout.CancelAfter(5000);
+        var hello = await Wire.Get<Wire.Hello>(channel, timeout.Token);
+        Trace("hostVerified");
+        if (hello.Session != SystemDesk.Here || !SystemDesk.OnDefaultDesktop) throw new IOException("未确认子桌面。");
+        bool shared = DesktopFiles.Shared(hello.Desktop);
+        string help = hello.CheckOnly ? "本机联调：专用输入窗口、自动接管和临时桌面文本验证。画面在本机处理。" :
+            $"DeepSeek Harness 对话 …{hello.Owner}\n当前任务：{hello.Task ?? "本机桌面操作"}\n\n由此对话直接操作应用和文件，无需逐步批准。子桌面截图、窗口标题、可见控件及选中文字可能发给模型。";
+        string files = shared ? "两个桌面共用同一份桌面文件。" : "两个桌面目录不同，未启用共用文件。";
+        if (hello.Clipboard) files += "\n已请求共用剪贴板，子桌面应用可能粘贴主桌面内容。";
+        bool reused = parkedAt!=0 && remembered!=null &&
+            hello.Matches(remembered,parkedAt,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        parkedAt=0; remembered=null;
+        if (reused) remembered=hello with { Task=null };
+        else
+        {
+            WindowState=FormWindowState.Normal; TopMost=true;
+            string hint=hello.MayRemember
+                ? "记住后，交还再关窗，30 分钟内原对话的新虚拟桌面任务可直接接手。停止共享或退出 Harness 即失效。"
+                : "关闭窗口结束共享。";
+            if (!await Confirm($"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n点击、滚动或按键可接管，原对话说“继续”恢复。\n{hint}\n\n允许 DeepSeek Harness 接手子桌面？",hello)) return;
+        }
+        using var watcher = shared ? new DesktopFiles() : null;
+        consent = true; Bound(); Trace("shared"); notice.Text = "DeepSeek Harness · 已连接";
+        if (!hello.CheckOnly) DesktopLayout.Fit();
+        // Keep the local stop control available from the child taskbar,
+        // without obscuring the upper-left corner of the desktop.
+        TopMost = false;
+        WindowState = FormWindowState.Minimized;
+        if (hello.CheckOnly)
+        {
+            testWindow = new LiveTarget();
+            testWindow.FormClosed += (_, _) => { if (!closing.IsCancellationRequested) Close(); };
+            testWindow.Show(); await Task.Delay(350, closing.Token);
+        }
+        await Wire.Send(channel, new Wire.Reply("consent", SharedDesktop: shared,
+            Remembered: remembered!=null, Reused: reused), closing.Token);
+        while (!closing.Token.IsCancellationRequested)
+        {
+            var r = await Wire.Get<Request>(channel, closing.Token, 256 * 1024); Bound();
+            Wire.Reply answer;
+            try
+            {
+                if (r.Op=="standby" && remembered!=null && !hello.CheckOnly)
+                {
+                    consent=false;
+                    await Wire.Send(channel,new Wire.Reply(r.Id),closing.Token);
+                    parkedAt=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    return;
+                }
+                if (r.Op == "ping") answer = new(r.Id);
+                else if (r.Op == "observe")
+                {
+                    var apps = r.FindApp != null && testWindow == null ? SearchApps(r.FindApp) : Array.Empty<InstalledApp>();
+                    var shot = await Task.Run(() => ReadChild(true, r.Read == "selection" && testWindow == null)); Bound();
+                    shot = shot with { InstalledApps = apps };
+                    if (testWindow != null) shot = shot with { Target = testWindow.Describe(shot, Area) };
+                    foreach (string k in images.Where(x => Environment.TickCount64 - x.Value.when > 90000).Select(x => x.Key).ToArray()) images.Remove(k);
+                    images.Remove(lastObservation ?? ""); lastObservation = r.Id;
+                    images.Add(r.Id, (shot, Environment.TickCount64));
+                    answer = new(r.Id, Image: shot with { Focus = r.Id });
+                }
+                else if (r.Op == "zoom" && r.Detail == "native")
+                {
+                    if (!images.TryGetValue(r.Frame ?? "", out var saved) || Environment.TickCount64 - saved.when > 90000)
+                        throw new InvalidOperationException("原图已过期，请重新观察。");
+                    var part = await Task.Run(() => saved.shot.NativeCrop(r));
+                    Bound();
+                    answer = new(r.Id, Image: part);
+                }
+                else
+                {
+                    if (!images.Remove(r.Frame ?? "", out var old) || Environment.TickCount64 - old.when > 90000) throw new InvalidOperationException("画面已过期，请重新查看。");
+                    images.Clear(); r.Validate(old.shot);
+                    var fresh = await Task.Run(() => ReadChild(r.Control != 0)); old.shot.Check(fresh, r); Bound();
+                    await Wire.Send(channel, new Wire.Reply(r.Id, Ready: true), closing.Token);
+                    var decision = await Wire.Get<Request>(channel, closing.Token);
+                    if (decision.Id != r.Id || decision.Op != "commit") throw new InvalidOperationException("用户已接管，取消动作。");
+                    Bound();
+                    if (r.SavesFile || r.Op == "open_file")
+                    {
+                        if (!shared || !DesktopFiles.Shared(hello.Desktop) || (testWindow != null &&
+                            (r.Op != "save_text" || r.Text != "本机桌面文件联调" || !System.Text.RegularExpressions.Regex.IsMatch(r.FileName ?? "", @"\Adesk-check-[a-f0-9]{16}\.txt\z"))))
+                            throw new InvalidOperationException("当前不能写入共用桌面。");
+                        if (r.Op == "open_file") OpenCreated(r.FileName!);
+                        else
+                        {
+                            var bytes = r.Op == "save_office" ? OfficeFiles.Build(r.FileName!,r.Text!,r.Mode,r.DecimalColumns) : System.Text.Encoding.UTF8.GetBytes(r.Text!);
+                            DesktopFiles.WriteNew(r.FileName!,bytes);
+                            savedFiles[r.FileName!] = System.Security.Cryptography.SHA256.HashData(bytes);
+                        }
+                    }
+                    else Deliver(r, old.shot);
+                    answer = new(r.Id);
+                }
+            }
+            catch (InvalidOperationException ex) { answer = new(r.Id, ex.Message); }
+            catch (Exception ex) when (ex is ElementNotAvailableException or ExternalException or ArgumentException or InvalidDataException)
+            {
+                answer = new(r.Id, "当前画面或焦点暂时不可用。请重新观察并核对结果，不要重复动作。");
+            }
+            await Wire.Send(channel, answer, closing.Token);
+        }
     }
     [DllImport("user32")] static extern nint GetForegroundWindow();
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);

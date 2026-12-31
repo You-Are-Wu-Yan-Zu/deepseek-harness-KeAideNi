@@ -65,7 +65,8 @@ internal sealed partial class DeskWindow
     {
         if (quitting || pairing || !taskOpen || gate.State != "waiting" || tag == null || desk != null || connectionFailed || id != childId) return;
         var ct = life.Token; pairing = true;
-        note = $"请在窗口内的子桌面双击「{Program.DisplayName}」，确认共享。";
+        pairingSince=Environment.TickCount64; showPairHint=false;
+        note = $"首次使用请在子桌面双击「{Program.DisplayName}」选择共享方式。";
         UpdateControls();
         try
         {
@@ -75,7 +76,7 @@ internal sealed partial class DeskWindow
             if (listener != null) await listener.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
             ct.ThrowIfCancellationRequested();
             Track("pairing", id);
-            var pending = SharedChild.Wait(id, liveCheck, tag, goal, view.Clipboard, deadline.Token);
+            var pending = SharedChild.Wait(id, liveCheck, tag, goal, view.Clipboard, conversation, requestedAt, harnessPid, deadline.Token);
             listener = pending;
             var next = await pending;
             if (ct.IsCancellationRequested) { next.Dispose(); return; }
@@ -97,15 +98,18 @@ internal sealed partial class DeskWindow
         var previous = life; life = new(); previous.Cancel(); previous.Dispose();
         if (state != "agent") stoppedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         gate.Set(state); note = text;
-        WatchInput(state == "agent");
-        if (!quitting && !connectionFailed) windows?.Protect(state == "agent");
+        if (!quitting && state is not ("agent" or "human")) LeavePreview();
+        bool protectedView = state == "agent" || (inPreview && !quitting);
+        WatchInput(protectedView);
+        if (!quitting && !connectionFailed) windows?.Protect(protectedView);
         UpdateControls();
     }
-    void Halt() { if (!quitting) Close(); }
+    bool stopping, parking;
+    void Halt() { stopping = true; if (!quitting) Close(); }
     bool probing;
     async Task CheckPeer()
     {
-        if (desk is not { } peer || busy || probing || quitting) return;
+        if (desk is not { } peer || busy || probing || quitting || parking) return;
         probing = true;
         var ct = life.Token;
         try { await peer.Ping(ct); }
@@ -124,7 +128,7 @@ internal sealed partial class DeskWindow
         UnauthorizedAccessException => "当前用户无法连接，请检查本机程序权限。",
         _ => ex.Message.Length < 210 ? ex.Message : "连接异常，请重试。"
     };
-    object Status() => new
+    object Status(Dictionary<string,bool>? fileChecks = null) => new
     {
         state = gate.State,
         source = childId > 0 ? $"Windows  ·  子会话 {childId}" : null,
@@ -132,7 +136,8 @@ internal sealed partial class DeskWindow
         disconnect, waitingForReconnect = WaitingForReconnect, awaitingLogin = windows?.AwaitingLogin == true,
         actions = desk?.Actions ?? [],
         launchableApps = desk != null && gate.State == "agent" && !liveCheck ? launchableApps : [],
-        pairing, taskOpen, desktopFiles = desk?.FilesStatus,
+        pairing, taskOpen, desktopFiles = desk?.FilesStatus, fileChecks, remembered = desk?.Remembered ?? false,
+        reused = desk?.Reused ?? false,
         task = goal, continuous = gate.State == "agent", step = sentCount,
         live = liveCheck ? new { milestones, failed = connectionFailed, detail = note } : null,
         next = gate.State switch
@@ -148,13 +153,17 @@ internal sealed partial class DeskWindow
     };
     async Task<object> Execute(Request r)
     {
+        if (parking && r.Op!="stop") throw new InvalidOperationException("窗口正在关闭，请稍后重新打开。");
         CheckTime();
+        if (r.Op == "cancel_task") return await CancelTask();
+        if (cancellingTask && r.Op is not ("pause" or "status" or "stop"))
+            throw new InvalidOperationException("任务正在结束，已停止后续操作。");
         if (r.Op == "open") { BeginTask(r); return Status(); }
         if (r.Op == "resume") { Resume(false,r); return Status(); }
         if (r.Op == "status") return Status();
         if (r.Op == "check_frame") return new { valid = desk != null && !busy && gate.IsCurrent(r.Frame) };
         if (r.Op == "wait") return await WaitForControl();
-        if (r.Op == "finish") { FinishTask(); return Status(); }
+        if (r.Op == "finish") return await FinishChecked();
         if (r.Op == "stop") return new { state = "closed" };
         if (r.Op == "pause") { PauseTask(); return Status(); }
         gate.RequireAgent();
@@ -187,7 +196,7 @@ internal sealed partial class DeskWindow
                 return new { png = original.Crop(r), r.Width, r.Height, r.Frame, origin = new { r.X, r.Y }, next = "局部坐标需加上 origin 才是原图坐标。" };
             }
             if (r.Op == "control") r = r.ResolveControl(gate.Current(r));
-            if (r.Op == "open_file" && (r.FileName == null || !taskFiles.Contains(r.FileName)))
+            if (r.Op == "open_file" && (r.FileName == null || !taskFiles.ContainsKey(r.FileName)))
                 throw new InvalidOperationException("只能打开本次任务中新建、已回读核对的桌面文件。");
             var seen = gate.Consume(r);
             ct.ThrowIfCancellationRequested(); CheckTime(); gate.RequireAgent();

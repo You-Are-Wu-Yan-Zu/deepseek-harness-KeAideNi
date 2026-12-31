@@ -12,6 +12,8 @@ internal sealed partial class DeskWindow : Form
     readonly bool liveCheck;
     readonly List<object> milestones = [];
     bool connectionFailed, pairing, busy, quitting;
+    long pairingSince;
+    bool showPairHint;
     int childId = -1;
     SharedChild? desk;
     WindowsView? windows;
@@ -43,9 +45,37 @@ internal sealed partial class DeskWindow : Form
         start.Click += (_, _) => Resume(true);
         take.Click += (_, _) => { if (gate.State == "waiting") PauseTask(); else TakeOver(); };
         stop.Click += (_, _) => Halt();
-        timeout.Tick += async (_, _) => { CheckTime(); await CheckPeer(); };
-        FormClosing += (_, _) =>
+        timeout.Tick += async (_, _) =>
         {
+            CheckTime();
+            if (pairing && !showPairHint && Environment.TickCount64-pairingSince>=3500)
+            {
+                showPairHint=true; UpdateControls();
+            }
+            await CheckPeer();
+        };
+        FormClosing += async (_, e) =>
+        {
+            if (parking && !stopping) { e.Cancel=true; return; }
+            if (!stopping && !quitting && !liveCheck && !taskOpen && gate.State=="human" &&
+                e.CloseReason==CloseReason.UserClosing && desk is { Remembered:true } peer)
+            {
+                // Only a normal close *after* handback may leave a locally
+                // opted-in peer waiting. Stop, loss and active work all revoke.
+                e.Cancel=true; parking=true; timeout.Stop();
+                try
+                {
+                    using var limit = new CancellationTokenSource(1600);
+                    await peer.StandBy(limit.Token).WaitAsync(limit.Token);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException) { }
+                finally
+                {
+                    parking=false;
+                    if (!quitting && !IsDisposed) BeginInvoke(Halt);
+                }
+                return;
+            }
             quitting = true; timeout.Stop(); toolbarTimer.Stop();
             ReleaseShare("stopped", "已关闭"); life.Dispose();
             var w = windows; windows = null; w?.Dispose();
@@ -72,13 +102,17 @@ internal sealed partial class DeskWindow : Form
         if (quitting) return;
         UpdateFrameColor();
         bool signingIn = !connectionFailed && windows?.AwaitingLogin == true;
-        loginHint.Visible = signingIn;
+        bool openingShare=pairing && showPairHint && !connectionFailed;
+        loginHint.Text = openingShare ? "首次共享：在子桌面双击同名图标并选择共享方式" : "若 Windows 提示登录，请及时在窗口内验证";
+        loginHint.Width = LogicalToDeviceUnits(openingShare ? 350 : 296);
+        loginHint.Visible = signingIn || openingShare;
         bool canPair = tag != null && taskOpen && gate.State == "waiting" && childId > 0 && desk == null && !pairing;
         retry.Visible = connectionFailed || canPair;
         retry.Text = canPair ? "重新共享" : "重新连接";
         start.Visible = taskOpen && gate.State == "paused" && !connectionFailed;
         start.Enabled = !busy && tag != null;
         take.Visible = taskOpen && (gate.State == "agent" || (gate.State == "waiting" && (!connectionFailed || WaitingForReconnect)));
+        preview.Visible = !liveCheck && gate.State == "agent" && !connectionFailed;
         stop.Visible = desk != null;
         // The live runner used to disconnect while the child still said
         // "click to take over". Show the handback on the host, independently
@@ -93,7 +127,7 @@ internal sealed partial class DeskWindow : Form
             message.BringToFront();
         }
         hints.SetToolTip(grip, "拖动窗口 · 双击切换最大化\n" + note);
-        if (connectionFailed || canPair || signingIn) ShowToolbar();
+        if (connectionFailed || canPair || signingIn || openingShare) ShowToolbar();
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys key)
     {

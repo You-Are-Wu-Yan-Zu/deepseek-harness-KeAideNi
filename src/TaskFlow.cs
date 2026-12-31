@@ -4,11 +4,14 @@ namespace AivdDesk;
 internal sealed partial class DeskWindow
 {
     string? goal;
-    bool taskOpen;
+    bool taskOpen, cancellingTask;
+    string? conversation;
+    int harnessPid;
+    long requestedAt;
     long stoppedAt;
     int sentCount;
     string? openedDocument;
-    readonly HashSet<string> taskFiles = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string,byte[]> taskFiles = new(StringComparer.OrdinalIgnoreCase);
     readonly string[] launchableApps = ChildShare.LaunchNames.Where(app => File.Exists(ChildShare.ProgramFile(app))).ToArray();
     void RefreshIdle() => expiry = Environment.TickCount64 + 20 * 60 * 1000;
     void StartControl()
@@ -16,6 +19,7 @@ internal sealed partial class DeskWindow
         if (quitting || desk == null || tag == null || !taskOpen || busy || connectionFailed) return;
         RefreshIdle();
         Change("agent", "已就绪 · 移动鼠标不会暂停，点击、滚动或按键即可接管。" + desk.FilesHint);
+        if (desk.Reused && !inPreview) ShowToolbar();
     }
     bool NewMessage(Request r) => r.UserAt > stoppedAt && r.UserAt <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     void PauseTask()
@@ -31,7 +35,7 @@ internal sealed partial class DeskWindow
     void Resume(bool fromWindow, Request? request = null)
     {
         if (gate.State == "agent") return;
-        if (gate.State != "paused" || !taskOpen || busy || quitting || connectionFailed ||
+        if (gate.State != "paused" || !taskOpen || busy || cancellingTask || quitting || connectionFailed ||
             (!fromWindow && (request == null || !request.Continue || !NewMessage(request)))) return;
         if (desk != null) StartControl();
         else
@@ -51,8 +55,12 @@ internal sealed partial class DeskWindow
             return;
         }
         if (busy || gate.State == "agent") throw new InvalidOperationException("请先结束原任务，再请求新的操作。");
-        if (desk != null && !NewMessage(request))
-            throw new InvalidOperationException("任务已交还。请等待用户发出新任务。");
+        if (desk != null && (!NewMessage(request) || (!liveCheck && (!request.DesktopRequest ||
+            conversation == null || request.Conversation != conversation))))
+            throw new InvalidOperationException("任务已交还。请等待用户在原对话发出新的“虚拟桌面：任务”。");
+        conversation = !liveCheck && Guid.TryParseExact(request.Conversation,"D",out _) ? request.Conversation : null;
+        harnessPid = conversation == null ? 0 : request.HarnessPid;
+        requestedAt = !liveCheck && request.DesktopRequest && NewMessage(request) ? request.UserAt : 0;
         taskFiles.Clear(); openedDocument=null;
         taskOpen = true; goal = text; sentCount = 0;
         if (desk != null) StartControl();
@@ -66,6 +74,42 @@ internal sealed partial class DeskWindow
         taskOpen = false; goal = null;
         if (desk == null) pairing = false;
         Change(desk != null ? "human" : "waiting", $"本次任务已交还，共执行 {sentCount} 步。下一项任务可在同一对话中开始。");
+    }
+    async Task<object> FinishChecked()
+    {
+        Dictionary<string,bool>? checks=null;
+        if (!busy && gate.State=="agent" && desk!=null && taskFiles.Count!=0)
+        {
+            var ct=life.Token;
+            var files=taskFiles.ToArray();
+            busy=true;
+            try
+            {
+                checks=await Task.Run(()=>files.ToDictionary(f=>f.Key,f=>{
+                    ct.ThrowIfCancellationRequested();
+                    return DesktopFiles.MatchesDigest(f.Key,f.Value);
+                }),ct);
+                ct.ThrowIfCancellationRequested();
+            }
+            finally { busy=false; UpdateControls(); }
+        }
+        FinishTask();
+        return Status(checks);
+    }
+    async Task<object> CancelTask()
+    {
+        if (!taskOpen || cancellingTask) return Status();
+        cancellingTask = true;
+        try
+        {
+            PauseTask();
+            // Already committed input cannot be undone. Wait for its reply,
+            // with the old frame and all further actions already invalidated.
+            while (busy && !quitting) await Task.Delay(40);
+            if (!quitting && taskOpen) FinishTask();
+            return Status();
+        }
+        finally { cancellingTask = false; }
     }
     bool WaitingForReconnect => taskOpen && !quitting && gate.State == "waiting" &&
         connectionFailed && disconnect?.MayRetry == true;
@@ -163,9 +207,12 @@ internal sealed partial class DeskWindow
         try
         {
             if (createdFile != null)
-                desktopContentVerified = await Task.Run(() => req.Op == "save_office"
-                    ? OfficeFiles.Verify(createdFile,req.Text!) : DesktopFiles.MatchesCreated(createdFile, req.Text), ct);
-            if (desktopContentVerified == true && !ct.IsCancellationRequested) taskFiles.Add(createdFile!);
+            {
+                var digest = System.Security.Cryptography.SHA256.HashData(req.Op == "save_office"
+                    ? OfficeFiles.Build(createdFile,req.Text!,req.Mode,req.DecimalColumns) : System.Text.Encoding.UTF8.GetBytes(req.Text!));
+                desktopContentVerified = await Task.Run(() => DesktopFiles.MatchesDigest(createdFile,digest),ct);
+                if (desktopContentVerified == true && !ct.IsCancellationRequested) taskFiles[createdFile]=digest;
+            }
             await Task.Delay(req.Op is "launch" or "switch" or "open_file" ? 800 : 380, ct);
             CheckTime(); ct.ThrowIfCancellationRequested(); gate.RequireAgent();
             Shot updated;
