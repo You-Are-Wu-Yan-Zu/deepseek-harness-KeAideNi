@@ -103,18 +103,26 @@ internal sealed partial class ChildShare
         else if (!ShowWindowAsync(h,layout switch { "maximize" => 3, "minimize" => 6, "restore" => 9, _ => throw new InvalidOperationException() }))
             throw new InvalidOperationException("无法改变该窗口状态。");
     }
-    internal static bool HasBrowserWindow(string app)
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetClassName(nint h, StringBuilder name, int count);
+    internal static HashSet<nint> BrowserWindows(string app)
     {
-        foreach (var p in Process.GetProcessesByName(app))
+        var windows = new HashSet<nint>();
+        var name = new StringBuilder(80);
+        EnumWindows((h, unused) =>
         {
-            using (p)
             try
             {
-                if (p.SessionId == SystemDesk.Here && p.MainWindowHandle != 0 && IsWindowVisible(p.MainWindowHandle)) return true;
+                if (!IsWindowVisible(h) || GetClassName(h,name,name.Capacity) == 0 ||
+                    name.ToString() != "Chrome_WidgetWin_1" || GetWindowThreadProcessId(h, out int pid) == 0 ||
+                    DwmGetWindowAttribute(h,14,out int hidden,4) != 0 || hidden != 0) return true;
+                using var p = Process.GetProcessById(pid);
+                if (p.SessionId == SystemDesk.Here && string.Equals(p.ProcessName, app, StringComparison.OrdinalIgnoreCase) &&
+                    Caption(h).Length != 0) windows.Add(h);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
-        }
-        return false;
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            return true;
+        },0);
+        return windows;
     }
     internal static readonly string[] LaunchNames = ["notepad","calculator","paint","explorer","charmap","word","excel","powerpoint","browser","edge","chrome"];
     static string? OfficeProgram(string file)

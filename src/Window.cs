@@ -31,6 +31,7 @@ internal sealed partial class DeskWindow : Form
         Font = PaintKit.Font(14); BackColor = Fog;
         AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi; MinimumSize = new Size(780, 495);
         var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
+        view = view.ForDisplay(area.Size);
         int width = Math.Min(1152, Math.Min(area.Width - 64, (area.Height - 64) * view.Width / view.Height));
         SetUpFrame();
         ClientSize = new Size(width, width * view.Height / view.Width); StartPosition = FormStartPosition.CenterScreen;

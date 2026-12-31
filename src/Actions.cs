@@ -46,7 +46,7 @@ internal sealed partial class DeskWindow
                 childId = n; note = $"本机子会话 {n} 已连接。";
                 if (tag != null && taskOpen && gate.State == "waiting") Pair(n); else UpdateControls();
             };
-            view = ViewOptions.Load();
+            view = ViewOptions.Load().ForDisplay(Screen.FromControl(this).WorkingArea.Size);
             if (liveCheck) view = view with { Clipboard = false };
             surface.Controls.Add(w); UpdateControls(); w.StartView(view);
         }

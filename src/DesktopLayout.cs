@@ -30,7 +30,10 @@ internal static class DesktopLayout
 
     internal static bool Stale(Rectangle screen, Rectangle parent, Rectangle layer) =>
         screen.Location == Point.Empty && parent == screen && layer.Location == parent.Location &&
-        layer.Size != screen.Size && ViewOptions.Sizes.Contains(screen.Size) && ViewOptions.Sizes.Contains(layer.Size);
+        layer.Size != screen.Size && PlausibleDisplay(screen.Size) && PlausibleDisplay(layer.Size);
+
+    static bool PlausibleDisplay(Size size) => size.Width is >= 1280 and <= 8192 &&
+        size.Height is >= 720 and <= 8192 && size.Width % 4 == 0;
 
     static int Owner(nint h) => GetWindowThreadProcessId(h, out int pid) == 0 ? 0 : pid;
 

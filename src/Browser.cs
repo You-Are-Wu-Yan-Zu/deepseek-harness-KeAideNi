@@ -41,8 +41,32 @@ internal static class Browser
         start.ArgumentList.Add("--user-data-dir=" + profile);
         start.ArgumentList.Add("--no-first-run");
         start.ArgumentList.Add("--new-window");
-        start.ArgumentList.Add(Address(url));
+        start.ArgumentList.Add(url == null ? (family == "Edge" ? "edge://newtab/" : "chrome://newtab/") : Address(url));
         return start;
+    }
+    internal static void OpenShortcut(bool edge, string? source = null)
+    {
+        int here = SystemDesk.Here, console = SystemDesk.ConsoleId;
+        if (edge && here > 0 && here == console && SystemDesk.OnDefaultDesktop && SystemDesk.Active(here))
+        {
+            // A normal desktop click must continue to open the normal profile.
+            string file = Find("edge") ?? throw new InvalidOperationException("找不到 Microsoft Edge。");
+            var normal = new ProcessStartInfo(file) { UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory };
+            if (source is "desktop" or "taskbar") normal.ArgumentList.Add("--source-shortcut-location=" + source);
+            using var launched = Process.Start(normal) ?? throw new InvalidOperationException("无法打开 Microsoft Edge。");
+            return;
+        }
+        DesktopLayout.Fit();
+        string app = edge ? "edge" : "browser";
+        string? name = Path.GetFileNameWithoutExtension(Find(app));
+        var before = name == null ? [] : ChildShare.BrowserWindows(name);
+        var opened = Launch(app, null);
+        for (int attempt = 0; attempt < 60; ++attempt)
+        {
+            if (ChildShare.BrowserWindows(opened).Except(before).Any()) return;
+            Thread.Sleep(200);
+        }
+        throw new InvalidOperationException("未检测到新的子桌面浏览器窗口。请检查子桌面任务栏和浏览器提示。");
     }
     internal static string Launch(string app,string? url)
     {

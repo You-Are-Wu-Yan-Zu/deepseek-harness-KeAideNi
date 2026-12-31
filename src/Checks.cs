@@ -7,6 +7,12 @@ internal sealed partial class DeskWindow
     {
         var fullHD = new Rectangle(0, 0, 1920, 1080);
         var previous = new Rectangle(0, 0, 1440, 900);
+        var monitor = new Rectangle(0, 0, 2560, 1600);
+        var saved = ViewOptions.Parse("""{"width":1920,"height":1080,"clipboard":true}""");
+        if (saved.ForDisplay(monitor.Size).Size != monitor.Size || !saved.ForDisplay(monitor.Size).Clipboard ||
+            (saved with { FitScreen=false }).ForDisplay(monitor.Size).Size != fullHD.Size ||
+            !DesktopLayout.Stale(monitor,monitor,fullHD) || !DesktopLayout.Stale(fullHD,fullHD,monitor))
+            throw new Exception("Auto fit or wallpaper after resolution change failed");
         if (!DesktopLayout.Stale(fullHD, fullHD, previous) ||
             !DesktopLayout.Stale(previous, previous, fullHD) ||
             DesktopLayout.Stale(fullHD, fullHD, fullHD) ||
@@ -21,7 +27,7 @@ internal sealed partial class DeskWindow
         form.windows = view;
         form.surface.Controls.Add(view);
         form.UpdateControls();
-        view.Prepare(new ViewOptions(1920,1080,false));
+        view.Prepare(saved.ForDisplay(monitor.Size) with { Clipboard = false });
         static void FullView(DeskWindow host, WindowsView desktop)
         {
             host.PerformLayout();
@@ -237,6 +243,10 @@ internal sealed partial class DeskWindow
     {
         const string url="https://example.org/start?a=1&b=2";
         var options=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",3,@"C:\Local Data",url);
+        var manual=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",2,@"C:\Local Data",null);
+        if (manual.ArgumentList.Last() != "edge://newtab/" || !manual.ArgumentList.Contains("--new-window") ||
+            !manual.ArgumentList.Contains(@"--user-data-dir=C:\Local Data\AivdDesk\Browsers\Edge\Session-2"))
+            throw new Exception("Manual Edge launch missing new tab or child profile");
         if (options.UseShellExecute || !options.ArgumentList.Contains("--new-window") || options.ArgumentList.Last()!=url ||
             !options.ArgumentList.Contains(@"--user-data-dir=C:\Local Data\AivdDesk\Browsers\Edge\Session-3"))
             throw new Exception("Browser data or window mode not isolated");

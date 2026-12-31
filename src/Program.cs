@@ -76,7 +76,7 @@ internal static class Program
         try { return Run(args); }
         catch (Exception ex)
         {
-            if (args.Length == 0 || args is ["--child-browser"]) MessageBox.Show(ex.Message, DisplayName);
+            if (args.Length == 0 || args is ["--child-browser"] or ["--desktop-edge",..]) MessageBox.Show(ex.Message, DisplayName);
             else Console.Error.WriteLine(ex.GetType().Name + ": " + ex.Message);
             return 1;
         }
@@ -94,16 +94,10 @@ internal static class Program
             }, DisplayName);
             return 0;
         }
-        if (args is ["--child-browser"])
+        if (args is ["--child-browser"] or ["--desktop-edge"] or ["--desktop-edge", "desktop" or "taskbar"])
         {
-            DesktopLayout.Fit();
-            var app = Browser.Launch("browser",null);
-            for (int attempt=0; attempt<60; attempt++)
-            {
-                if (ChildShare.HasBrowserWindow(app)) return 0;
-                Thread.Sleep(200);
-            }
-            throw new InvalidOperationException("已发出启动请求，但尚未在子桌面找到浏览器窗口。请查看子桌面任务栏或系统提示。");
+            Browser.OpenShortcut(args[0] == "--desktop-edge", args.Length == 2 ? args[1] : null);
+            return 0;
         }
         if (args is ["--check-controls"]) { DeskWindow.VerifyControls(); return 0; }
         if (args is ["--check-windows"]) { DeskWindow.VerifyWindows(); return 0; }
