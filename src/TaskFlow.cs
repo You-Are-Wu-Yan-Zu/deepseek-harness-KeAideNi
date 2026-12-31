@@ -7,6 +7,7 @@ internal sealed partial class DeskWindow
     bool taskOpen;
     long stoppedAt;
     int sentCount;
+    readonly string[] launchableApps = ChildShare.LaunchNames.Where(app => File.Exists(ChildShare.ProgramFile(app))).ToArray();
     void RefreshIdle() => expiry = Environment.TickCount64 + 20 * 60 * 1000;
     void StartControl()
     {
@@ -15,12 +16,27 @@ internal sealed partial class DeskWindow
         Change("agent", "已就绪 · 移动鼠标不会暂停，点击、滚动或按键即可接管。" + desk.FilesHint);
     }
     bool NewMessage(Request r) => r.UserAt > stoppedAt && r.UserAt <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    void PauseTask()
+    {
+        if (!taskOpen) return;
+        if (gate.State == "agent") Change("paused", "对话已暂停共享。你可直接操作。");
+        else if (gate.State == "waiting")
+        {
+            pairing = false;
+            Change("paused", "已暂停等待，本次共享请求已撤销。恢复后请重新在子桌面确认。");
+        }
+    }
     void Resume(bool fromWindow, Request? request = null)
     {
         if (gate.State == "agent") return;
-        if (gate.State != "paused" || !taskOpen || desk == null || busy || quitting || connectionFailed ||
+        if (gate.State != "paused" || !taskOpen || busy || quitting || connectionFailed ||
             (!fromWindow && (request == null || !request.Continue || !NewMessage(request)))) return;
-        StartControl();
+        if (desk != null) StartControl();
+        else
+        {
+            Change("waiting", "正在等待本机子桌面连接，连接后请确认共享。");
+            if (childId > 0) Pair(childId);
+        }
     }
     void BeginTask(Request request)
     {
@@ -60,7 +76,8 @@ internal sealed partial class DeskWindow
         CheckTime(); gate.RequireAgent();
         RefreshIdle();
         if (liveCheck && s.Target?.Clicked == true) { note = "请先移动鼠标，确认没有暂停，再单击测试框空白处接管。"; UpdateControls(); }
-        return new { source = d.Label, actions = d.Actions, app = s.App, frame = gate.Issue(s), s.Width, s.Height, s.Png, s.Target,
+        return new { source = d.Label, actions = d.Actions, launchableApps = liveCheck ? [] : launchableApps,
+            app = s.App, frame = gate.Issue(s), s.Width, s.Height, s.NativeWidth, s.NativeHeight, s.Png, s.Target,
             s.Controls, s.Windows, cursor = new { s.Cursor.X, s.Cursor.Y }, sent, verified = false, step = sentCount,
             desktopFiles = d.FilesStatus, createdFile, desktopContentVerified,
             next = desktopContentVerified switch
@@ -80,13 +97,26 @@ internal sealed partial class DeskWindow
                 desktopContentVerified = await Task.Run(() => DesktopFiles.MatchesCreated(createdFile, req.Text), ct);
             await Task.Delay(req.Op is "launch" or "switch" ? 800 : 380, ct);
             CheckTime(); ct.ThrowIfCancellationRequested(); gate.RequireAgent();
-            var updated = await peer.Observe(ct);
+            Shot updated;
+            try { updated = await peer.Observe(ct); }
+            catch (InvalidOperationException e) when (e.Message is "当前窗口发生变化，请重试。" or "焦点已变化。" or
+                "请在子桌面选中一个应用。" or "当前画面或焦点暂时不可用。请重新观察并核对结果，不要重复动作。")
+            {
+                // One read-only retry for a transient repaint, under the same control lease.
+                // No replay of input, and no retry on a sensitive screen or after takeover.
+                await Task.Delay(520, ct);
+                CheckTime(); ct.ThrowIfCancellationRequested(); gate.RequireAgent();
+                updated = await peer.Observe(ct);
+            }
             ct.ThrowIfCancellationRequested(); return Frame(peer,updated,true,createdFile,desktopContentVerified);
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException)
         {
             if (!ct.IsCancellationRequested && ex is IOException) ReleaseShare("waiting", Explain(ex));
-            return new { sent = true, verified = false, createdFile, desktopContentVerified, state = gate.State, next = "操作已发送，但没有后续画面。禁止重复操作。暂停时请等本人恢复。" };
+            return new { sent = true, verified = false, createdFile, desktopContentVerified, desktopFiles = peer.FilesStatus,
+                step = sentCount, state = gate.State, observation = ct.IsCancellationRequested ? "interrupted" : "unavailable",
+                next = (desktopContentVerified == true ? "文件已从主桌面回读核实。" : "操作已发送。") +
+                    "暂时没有后续画面。禁止重复操作。仅在 agent 状态重新观察，暂停时请等本人恢复。" };
         }
     }
 }

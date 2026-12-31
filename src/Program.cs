@@ -30,6 +30,9 @@ internal static class SystemDesk
     public readonly record struct SessionState(string Name, int Error)
     {
         public bool Active => Name == "Active" && Error == 0;
+        // Windows can retain a child id after a cancelled logon, even though
+        // the corresponding session is gone. Only retry the local RDP client.
+        public bool Missing => Error == 2;
         public string Describe => Error == 5 ? "无权查询会话状态（Windows 5）" : Error != 0 ? $"无法查询会话状态（Windows {Error}）" :
             Name switch { "Active" => "活动", "Disconnected" => "已断开", "None" => "无子会话", _ => Name };
     }
@@ -55,7 +58,7 @@ internal static class SystemDesk
     {
         var id = Child; var state = State(id);
         return new { app = Program.DisplayName, session = Here, console = ConsoleId, child = id, childActive = state.Active, childState = state.Name,
-            childQueryError = state.Error, enabled = Enabled, desktop = Environment.UserInteractive, defaultDesktop = OnDefaultDesktop, windows = Environment.OSVersion.VersionString };
+            childQueryError = state.Error, childMissing = state.Missing, enabled = Enabled, desktop = Environment.UserInteractive, defaultDesktop = OnDefaultDesktop, windows = Environment.OSVersion.VersionString };
     }
 }
 internal static class Program

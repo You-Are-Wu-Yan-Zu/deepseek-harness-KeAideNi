@@ -52,13 +52,14 @@ internal sealed class WindowsView : UserControl
     {
         if (failed || IsDisposed) return; failed = true; poll.Stop(); Lost?.Invoke(info);
     }
-    public void Prepare()
+    public void Prepare(ViewOptions? options = null)
     {
+        options ??= ViewOptions.Default;
         ((ISupportInitialize)client).BeginInit(); ((ISupportInitialize)client).EndInit();
-        client.Server = "localhost"; client.DesktopWidth = 1440; client.DesktopHeight = 900; client.ColorDepth = 32;
+        client.Server = "localhost"; client.DesktopWidth = options.Size.Width; client.DesktopHeight = options.Size.Height; client.ColorDepth = 32;
         var advanced = client.AdvancedSettings9;
         advanced.SmartSizing = true; advanced.RedirectDrives = false; advanced.RedirectPrinters = false;
-        advanced.RedirectPorts = false; advanced.RedirectClipboard = false; advanced.RedirectSmartCards = false;
+        advanced.RedirectPorts = false; advanced.RedirectClipboard = options.Clipboard; advanced.RedirectSmartCards = false;
         advanced.EnableCredSspSupport = true; advanced.EnableAutoReconnect = false;
         var instance = client.GetOcx();
         var ns = (IMsRdpClientNonScriptable5)instance;
@@ -68,13 +69,13 @@ internal sealed class WindowsView : UserControl
         if (x.get_Property("ConnectToChildSession") is not true || client.Server != "localhost") throw new InvalidOperationException("Windows 未确认仅连接本机子桌面，已取消。");
         Record("childOnly");
     }
-    public void StartView()
+    public void StartView(ViewOptions options)
     {
         if (attempted) return; attempted = true;
         try
         {
             if (!SystemDesk.Enabled || SystemDesk.ConsoleId != SystemDesk.Here || !SystemDesk.OnDefaultDesktop || !SystemDesk.Active(SystemDesk.Here)) throw new InvalidOperationException("请在本机交互桌面打开，并启用 Windows 子会话功能。");
-            Prepare(); Status?.Invoke("正在连接本机子桌面。如需登录，请在 Windows 窗口中验证。");
+            Prepare(options); Status?.Invoke("正在连接本机子桌面。如需登录，请在 Windows 窗口中验证。");
             Record("connectRequested"); client.Connect(); if (!failed) poll.Start();
         }
         catch (Exception ex) { Record("connectionError", ex.HResult); Failure("无法打开 Windows 子会话：" + ex.Message); }

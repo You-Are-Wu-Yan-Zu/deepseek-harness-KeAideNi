@@ -33,6 +33,38 @@ internal sealed partial class ChildShare : Form
         if (!consent || closing.IsCancellationRequested || SystemDesk.Here == SystemDesk.ConsoleId || !SystemDesk.Active(SystemDesk.Here) || !SystemDesk.Active(SystemDesk.ConsoleId)) throw new IOException("共享连接已失效。");
         Wire.Verify(channel, SystemDesk.ConsoleId);
     }
+    async Task<bool> Confirm(string message)
+    {
+        using var dialog = new Form
+        {
+            Text = Program.DisplayName, Font = PaintKit.Font(15), BackColor = PaintKit.Fog, ForeColor = PaintKit.Ink,
+            StartPosition = FormStartPosition.CenterScreen, ShowInTaskbar = false, MinimizeBox = false,
+            MaximizeBox = false, FormBorderStyle = FormBorderStyle.FixedDialog, AutoScaleMode = AutoScaleMode.Dpi,
+            AutoScaleDimensions = new SizeF(96,96), ClientSize = new Size(514,415)
+        };
+        var text = new TextBox { Text = message.ReplaceLineEndings(), BorderStyle = BorderStyle.None, BackColor = PaintKit.Fog,
+            ReadOnly = true, Multiline = true, TabStop = false, ScrollBars = ScrollBars.Vertical, Bounds = new(22,20,475,327) };
+        var no = new Button { Text = "否", DialogResult = DialogResult.No, Bounds = new(301,360,90,35), TabIndex = 0 };
+        var yes = new Button { Text = "是", DialogResult = DialogResult.Yes, Bounds = new(401,360,90,35), TabIndex = 1 };
+        dialog.Controls.AddRange([no,yes,text]);
+        dialog.CancelButton = no; dialog.AcceptButton = no;
+        using var pending = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+        // There is no host traffic before consent. Closing the listener on
+        // pause/finish must dismiss this dialog and release the child mutex.
+        async Task<bool> WatchHost()
+        {
+            try { await channel.ReadAsync(new byte[1].AsMemory(), pending.Token); }
+            catch (OperationCanceledException) when (pending.IsCancellationRequested) { return true; }
+            catch (Exception e) when (e is ObjectDisposedException or IOException) { }
+            if (!dialog.IsDisposed && dialog.Visible) dialog.DialogResult = DialogResult.Cancel;
+            return false;
+        }
+        Task<bool>? watching = null;
+        dialog.Shown += (_,_) => { no.Focus(); watching = WatchHost(); };
+        var answer = dialog.ShowDialog(this);
+        pending.Cancel();
+        return watching != null && await watching && answer == DialogResult.Yes && !closing.IsCancellationRequested;
+    }
     async Task Loop()
     {
         try
@@ -48,7 +80,8 @@ internal sealed partial class ChildShare : Form
             string help = hello.CheckOnly ? "本机联调：专用输入窗口、自动接管和临时桌面文本验证。画面在本机处理。" :
                 $"DeepSeek 对话 …{hello.Owner}\n当前任务：{hello.Task ?? "本机桌面操作"}\n\n本窗口内的任务可直接操作应用和文件，不再逐步确认。整个子桌面截图、窗口标题和控件会返回 Harness，可能发给模型。";
             string files = shared ? "两个桌面共用同一份桌面文件。" : "两个桌面目录不同，未启用共用文件。";
-            if (MessageBox.Show(this, $"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n移动鼠标不会暂停。点击、滚动、触摸或按键可接管，在原对话说“继续”恢复。关闭窗口即结束共享。\n\n开启本次协作？", Program.DisplayName, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (hello.Clipboard) files += "\n已请求共用剪贴板，子桌面应用可能粘贴主桌面内容。";
+            if (!await Confirm($"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n移动鼠标不会暂停。点击、滚动、触摸或按键可接管，在原对话说“继续”恢复。关闭窗口即结束共享。\n\n开启本次协作？")) return;
             using var watcher = shared ? new DesktopFiles() : null;
             consent = true; Bound(); Trace("shared"); notice.Text = "已共享 · 无需重复打开";
             // Keep the local stop control available from the child taskbar,
@@ -64,7 +97,7 @@ internal sealed partial class ChildShare : Form
             await Wire.Send(channel, new Wire.Reply("consent", SharedDesktop: shared), closing.Token);
             while (!closing.Token.IsCancellationRequested)
             {
-                var r = await Wire.Get<Request>(channel, closing.Token, 32 * 1024); Bound();
+                var r = await Wire.Get<Request>(channel, closing.Token, 256 * 1024); Bound();
                 Wire.Reply answer;
                 try
                 {
@@ -77,6 +110,14 @@ internal sealed partial class ChildShare : Form
                         images.Remove(lastObservation ?? ""); lastObservation = r.Id;
                         images.Add(r.Id, (shot, Environment.TickCount64));
                         answer = new(r.Id, Image: shot with { Focus = r.Id });
+                    }
+                    else if (r.Op == "zoom" && r.Detail == "native")
+                    {
+                        if (!images.TryGetValue(r.Frame ?? "", out var saved) || Environment.TickCount64 - saved.when > 90000)
+                            throw new InvalidOperationException("原图已过期，请重新观察。");
+                        var part = await Task.Run(() => saved.shot.NativeCrop(r));
+                        Bound();
+                        answer = new(r.Id, Image: part);
                     }
                     else
                     {
@@ -99,6 +140,10 @@ internal sealed partial class ChildShare : Form
                     }
                 }
                 catch (InvalidOperationException ex) { answer = new(r.Id, ex.Message); }
+                catch (Exception ex) when (ex is ElementNotAvailableException or ExternalException or ArgumentException or InvalidDataException)
+                {
+                    answer = new(r.Id, "当前画面或焦点暂时不可用。请重新观察并核对结果，不要重复动作。");
+                }
                 await Wire.Send(channel, answer, closing.Token);
             }
         }
@@ -142,7 +187,7 @@ internal sealed partial class ChildShare : Form
         Bound(); var before = Foreground(); Sensitive(); var area = Area;
         using var image = new Bitmap(area.Width, area.Height);
         using (var g = Graphics.FromImage(image)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
-        var shot = Shot.Make(image, Identity(before), before.app);
+        var shot = Shot.Make(image, Identity(before), before.app, describe);
         if (describe) shot = Describe(shot, before, area);
         if (Foreground() != before) throw new InvalidOperationException("当前窗口发生变化，请重试。");
         Sensitive(); return shot;
@@ -187,13 +232,21 @@ internal sealed partial class ChildShare : Form
             if (r.Op == "drag")
             {
                 int tx = (int)((r.ToX + 0.5) * area.Width / frame.Width), ty = (int)((r.ToY + 0.5) * area.Height / frame.Height);
+                var destination = f.window;
+                if (r.TargetWindow != 0)
+                {
+                    var target = frame.Windows.Single(w => w.Id == r.TargetWindow);
+                    CheckWindow(target);
+                    destination = target.Handle;
+                }
                 MouseEvent(2);
                 for (int i = 1; i <= 16; i++)
                 {
                     int dx = x + (tx - x) * i / 16, dy = y + (ty - y) * i / 16;
                     var dest = new Point(dx + area.Left, dy + area.Top);
-                    if (!area.Contains(dest) || GetAncestor(WindowFromPoint(dest), 2) != f.window)
-                        throw new InvalidOperationException("拖动路径离开了目标窗口。");
+                    var hit = GetAncestor(WindowFromPoint(dest), 2);
+                    if (!area.Contains(dest) || (hit != f.window && hit != destination) || (i == 16 && hit != destination))
+                        throw new InvalidOperationException("拖动路径或落点与指定窗口不符。请先将两个窗口并排放好并重新观察。");
                     MouseEvent(0x8001, (int)((dx + 0.5) * 65536 / area.Width), (int)((dy + 0.5) * 65536 / area.Height));
                 }
                 MouseEvent(4);
@@ -205,7 +258,18 @@ internal sealed partial class ChildShare : Form
         }
         else if (r.Op == "type")
         {
-            foreach (char ch in r.Text!) KeyEvent(0, ch, 4);
+            if (r.Mode == "document")
+            {
+                var focused = AutomationElement.FocusedElement;
+                if (focused == null || focused.Current.ProcessId != f.pid || focused.Current.IsPassword ||
+                    focused.Current.ControlType != ControlType.Document)
+                    throw new InvalidOperationException("当前未聚焦可确认的文档正文。请选中正文，或用单行输入。");
+            }
+            foreach (char ch in r.Text!.ReplaceLineEndings("\n"))
+            {
+                if (ch == '\n') KeyEvent((ushort)Keys.Enter, 0, 0);
+                else KeyEvent(0, ch, 4);
+            }
         }
         else
         {

@@ -6,8 +6,8 @@ internal sealed class LiveTarget : Form
 {
     const string Sample = "你好，子桌面";
     readonly TextBox editor = new() { Dock = DockStyle.Top, MaxLength = 20, Font = PaintKit.Font(25), ImeMode = ImeMode.Disable };
-    readonly Button verify = new() { Text = "确认收到", Dock = DockStyle.Bottom, Height = 110, BackColor = PaintKit.Mint, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
-    readonly Label status = new() { Text = "等待助手输入「你好，子桌面」", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
+    readonly Button verify = new() { Text = "等待助手自动点击", Dock = DockStyle.Bottom, Height = 110, BackColor = PaintKit.Mint, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+    readonly Label status = new() { Text = "正在自动测试，暂时不用操作。", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
     bool clicked;
     public LiveTarget()
     {
@@ -20,12 +20,12 @@ internal sealed class LiveTarget : Form
         editor.TextChanged += (_, _) =>
         {
             clicked = false;
-            status.Text = editor.Text == Sample ? "已收到中文，请继续确认点击" : "等待助手输入「你好，子桌面」";
+            status.Text = editor.Text == Sample ? "正在检查按键和桌面文件，请先不要点击。\r\n等下方按钮变成「点击已收到」再接管。" : "正在自动测试，暂时不用操作。";
         };
         verify.Click += (_, _) =>
         {
             if (editor.Text != Sample) return;
-            clicked = true; verify.Text = "点击已收到"; status.Text = $"子会话 {SystemDesk.Here} 已收到中文和点击。\r\n移动鼠标应保持协作，再单击这里接管。\r\n联调结束时本窗口会自动关闭。";
+            clicked = true; verify.Text = "点击已收到"; status.Text = "请单击这里接管一次，然后停手。\r\n本机联调会模拟“继续”，再显示交还结果。";
         };
         Shown += (_, _) => { Activate(); editor.Focus(); };
     }

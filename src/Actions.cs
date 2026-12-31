@@ -3,9 +3,11 @@ namespace AivdDesk;
 
 internal sealed partial class DeskWindow
 {
-    void OpenDesktop()
+    bool opening;
+    async void OpenDesktop()
     {
-        if (quitting || pairing || desk != null) return;
+        if (quitting || opening || pairing || desk != null) return;
+        opening = true;
         var old = windows; windows = null; old?.Dispose();
         childId = -1; connectionFailed = false;
         try
@@ -14,7 +16,21 @@ internal sealed partial class DeskWindow
                 throw new InvalidOperationException("请在本机 Windows 主桌面启动。");
             int id = SystemDesk.Child;
             var state = SystemDesk.State(id);
-            if (id > 0 && state.Error != 0) throw new InvalidOperationException($"子会话 {id}：{state.Describe}。请在原登录用户的桌面重试。");
+            // WTS can lag behind a just-closed client. Wait for a clean
+            // disconnect; never take over or terminate a still active client.
+            if (id > 0 && state.Active)
+            {
+                note = "正在等待上一个本机窗口断开…";
+                UpdateControls();
+                for (int i = 0; i < 24 && state.Active; i++)
+                {
+                    await Task.Delay(250);
+                    if (quitting || IsDisposed) return;
+                    id = SystemDesk.Child;
+                    state = SystemDesk.State(id);
+                }
+            }
+            if (id > 0 && state.Error != 0 && !state.Missing) throw new InvalidOperationException($"子会话 {id}：{state.Describe}。请在原登录用户的桌面重试。");
             if (id > 0 && state.Active)
                 throw new InvalidOperationException($"本机子会话 {id} 已在其他窗口打开。\r\n可继续使用原窗口，或关闭原窗口后点「重新连接」。");
             note = "正在连接本机 Windows 子桌面…";
@@ -26,11 +42,14 @@ internal sealed partial class DeskWindow
             {
                 if (windows != w || connectionFailed || quitting) return;
                 childId = n; note = $"本机子会话 {n} 已连接。";
-                if (tag != null && taskOpen) Pair(n); else UpdateControls();
+                if (tag != null && taskOpen && gate.State == "waiting") Pair(n); else UpdateControls();
             };
-            surface.Controls.Add(w); UpdateControls(); w.StartView();
+            view = ViewOptions.Load();
+            if (liveCheck) view = view with { Clipboard = false };
+            surface.Controls.Add(w); UpdateControls(); w.StartView(view);
         }
         catch (Exception ex) { Failed(Explain(ex)); }
+        finally { opening = false; }
     }
     void Failed(string text)
     {
@@ -41,7 +60,7 @@ internal sealed partial class DeskWindow
     Task? listener;
     async void Pair(int id)
     {
-        if (quitting || pairing || !taskOpen || tag == null || desk != null || connectionFailed || id != childId) return;
+        if (quitting || pairing || !taskOpen || gate.State != "waiting" || tag == null || desk != null || connectionFailed || id != childId) return;
         var ct = life.Token; pairing = true;
         note = $"请在窗口内的子桌面双击「{Program.DisplayName}」，确认共享。";
         UpdateControls();
@@ -53,7 +72,7 @@ internal sealed partial class DeskWindow
             if (listener != null) await listener.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
             ct.ThrowIfCancellationRequested();
             Track("pairing", id);
-            var pending = SharedChild.Wait(id, liveCheck, tag, goal, deadline.Token);
+            var pending = SharedChild.Wait(id, liveCheck, tag, goal, view.Clipboard, deadline.Token);
             listener = pending;
             var next = await pending;
             if (ct.IsCancellationRequested) { next.Dispose(); return; }
@@ -108,6 +127,7 @@ internal sealed partial class DeskWindow
         source = childId > 0 ? $"Windows  ·  子会话 {childId}" : null,
         connection = connectionFailed ? "failed" : childId > 0 ? "connected" : "connecting",
         actions = desk?.Actions ?? [],
+        launchableApps = desk != null && gate.State == "agent" && !liveCheck ? launchableApps : [],
         pairing, taskOpen, desktopFiles = desk?.FilesStatus,
         task = goal, continuous = gate.State == "agent", step = sentCount,
         live = liveCheck ? new { milestones, failed = connectionFailed, detail = note } : null,
@@ -126,10 +146,11 @@ internal sealed partial class DeskWindow
         if (r.Op == "open") { BeginTask(r); return Status(); }
         if (r.Op == "resume") { Resume(false,r); return Status(); }
         if (r.Op == "status") return Status();
+        if (r.Op == "check_frame") return new { valid = desk != null && !busy && gate.IsCurrent(r.Frame) };
         if (r.Op == "wait") return await WaitForControl();
         if (r.Op == "finish") { FinishTask(); return Status(); }
         if (r.Op == "stop") return new { state = "closed" };
-        if (r.Op == "pause") { if (desk != null && gate.State == "agent") Change("paused", "对话已暂停共享。你可直接操作。"); return Status(); }
+        if (r.Op == "pause") { PauseTask(); return Status(); }
         gate.RequireAgent();
         if (busy || desk == null) throw new InvalidOperationException("正在处理其他操作。");
         var d = desk; var ct = life.Token; busy = true; UpdateControls();
@@ -144,6 +165,16 @@ internal sealed partial class DeskWindow
             if (r.Op == "zoom")
             {
                 var original = gate.Current(r);
+                if (r.Detail == "native")
+                {
+                    r.Validate(original);
+                    var region = await d.Zoom(r, original, ct);
+                    ct.ThrowIfCancellationRequested(); CheckTime(); gate.Current(r);
+                    double scaleX = (double)original.NativeWidth / original.Width, scaleY = (double)original.NativeHeight / original.Height;
+                    return new { region.Png, region.Width, region.Height, r.Frame, r.Detail,
+                        nativeOrigin = new { x = r.X * original.NativeWidth / original.Width, y = r.Y * original.NativeHeight / original.Height },
+                        scaleX, scaleY, next = "操作用完整预览图坐标：x = floor((nativeOrigin.x + 局部 x) / scaleX)，y 同理。" };
+                }
                 return new { png = original.Crop(r), r.Width, r.Height, r.Frame, origin = new { r.X, r.Y }, next = "局部坐标需加上 origin 才是原图坐标。" };
             }
             var seen = gate.Consume(r);
@@ -151,7 +182,8 @@ internal sealed partial class DeskWindow
             await d.Act(r, seen, ct, CheckTime);
             sentCount++;
             if (ct.IsCancellationRequested)
-                return new { sent = true, verified = false, state = gate.State, createdFile = r.Op == "save_text" ? r.FileName : null, next = "已交还控制，最后一个动作此前已发出。请勿重发。" };
+                return new { sent = true, verified = false, state = gate.State, desktopFiles = d.FilesStatus, step = sentCount,
+                    createdFile = r.Op == "save_text" ? r.FileName : null, next = "已交还控制，最后一个动作此前已发出。请勿重发。" };
             RefreshIdle();
             note = $"DeepSeek · 第 {sentCount} 步  /  {seen.App}  /  正在核对结果";
             UpdateControls();
@@ -176,7 +208,7 @@ internal sealed partial class DeskWindow
             while (!quitting)
             {
                 string? line = await Task.Run(Console.ReadLine);
-                if (line == null || line.Length > 24000) break;
+                if (line == null || line.Length > 256 * 1024) break;
                 var r = JsonSerializer.Deserialize<Request>(line, Program.Json);
                 if (r == null || string.IsNullOrWhiteSpace(r.Id)) break;
                 _ = Answer(r);

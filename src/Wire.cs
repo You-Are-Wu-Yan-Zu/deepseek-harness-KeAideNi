@@ -11,7 +11,7 @@ internal static class Wire
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
     public static string Name(int child) => "AivdDesk.local.v6." + child;
-    public record Hello(int Session, bool CheckOnly, string Owner, string? Task, string Desktop);
+    public record Hello(int Session, bool CheckOnly, string Owner, string? Task, string Desktop, bool Clipboard);
     public static void Verify(PipeStream pipe, int expectedSession)
     {
         int pid;
@@ -45,14 +45,14 @@ internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sh
     public string FilesHint => sharedDesktop ? "  ·  桌面文件共用" : "  ·  桌面目录不同";
     public string Label => $"Windows  ·  子会话 {id}";
     public string[] Actions => ["click", "type", "scroll", "key", "move", "drag", "switch", "launch", "zoom", ..sharedDesktop ? new[] { "save_text" } : Array.Empty<string>()];
-    public static async Task<SharedChild> Wait(int id, bool checkOnly, string owner, string? goal, CancellationToken ct)
+    public static async Task<SharedChild> Wait(int id, bool checkOnly, string owner, string? goal, bool clipboard, CancellationToken ct)
     {
         SystemDesk.Check(id);
         var p = new NamedPipeServerStream(Wire.Name(id), PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly | PipeOptions.FirstPipeInstance);
         try
         {
             await p.WaitForConnectionAsync(ct); Wire.Verify(p, id); SystemDesk.Check(id);
-            await Wire.Send(p, new Wire.Hello(id, checkOnly, owner, goal, DesktopFiles.Location), ct);
+            await Wire.Send(p, new Wire.Hello(id, checkOnly, owner, goal, DesktopFiles.Location, clipboard), ct);
             var response = await Wire.Get<Wire.Reply>(p, ct);
             if (response.Id != "consent") throw new IOException("对端没有确认共享。");
             SystemDesk.Check(id);
@@ -91,6 +91,8 @@ internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sh
     }
     public Task Ping(CancellationToken ct) => Round(new Request(Guid.NewGuid().ToString("N"), "ping"), ct);
     public async Task<Shot> Observe(CancellationToken ct) => (await Round(new Request(Guid.NewGuid().ToString("N"), "observe"), ct)).Image ?? throw new IOException("没有画面。");
+    public async Task<Shot> Zoom(Request request, Shot shot, CancellationToken ct) =>
+        (await Round(request with { Frame = shot.Focus }, ct)).Image ?? throw new InvalidOperationException("没有可用的原图。");
     public async Task Act(Request c, Shot s, CancellationToken ct, Action beforeCommit)
     {
         c.Validate(s);

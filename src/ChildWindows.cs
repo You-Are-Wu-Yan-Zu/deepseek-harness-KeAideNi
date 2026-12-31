@@ -55,7 +55,7 @@ internal sealed partial class ChildShare
         }, 0);
         return result.ToArray();
     }
-    static void SwitchTo(DeskApp target)
+    static void CheckWindow(DeskApp target)
     {
         RequireDefault();
         var h = target.Handle;
@@ -64,23 +64,51 @@ internal sealed partial class ChildShare
         using var process = Process.GetProcessById(id);
         if (process.SessionId != SystemDesk.Here || process.ProcessName != target.App || ProtectedApp(target.App))
             throw new InvalidOperationException("该窗口不属于本次操作范围。");
+    }
+    static void SwitchTo(DeskApp target)
+    {
+        CheckWindow(target);
+        var h = target.Handle;
         if (IsIconic(h)) ShowWindowAsync(h, 9);
         if (!SetForegroundWindow(h)) throw new InvalidOperationException("Windows 未同意切换窗口，请由你接管并选中目标应用。");
     }
-    static void Launch(string app)
+    internal static readonly string[] LaunchNames = ["notepad","calculator","paint","explorer","charmap","word","excel","powerpoint"];
+    static string? OfficeProgram(string file)
     {
-        string file = app switch
+        foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
         {
+            string root = Environment.GetFolderPath(folder);
+            if (string.IsNullOrEmpty(root)) continue;
+            foreach (string variant in new[] { @"root\Office16", "Office16", "Office15" })
+            {
+                string path = Path.Combine(root, "Microsoft Office", variant, file);
+                if (File.Exists(path)) return path;
+            }
+        }
+        return null;
+    }
+    internal static string? ProgramFile(string app) => app switch
+    {
             "notepad" => Path.Combine(Environment.SystemDirectory,"notepad.exe"),
             "calculator" => Path.Combine(Environment.SystemDirectory,"calc.exe"),
             "paint" => Path.Combine(Environment.SystemDirectory,"mspaint.exe"),
             "explorer" => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),
-            _ => throw new InvalidOperationException("不支持此应用。")
-        };
+            "charmap" => Path.Combine(Environment.SystemDirectory,"charmap.exe"),
+            "word" => OfficeProgram("WINWORD.EXE"),
+            "excel" => OfficeProgram("EXCEL.EXE"),
+            "powerpoint" => OfficeProgram("POWERPNT.EXE"),
+            _ => null
+    };
+    static void Launch(string app)
+    {
+        var file = ProgramFile(app);
         try
         {
             if (!File.Exists(file)) throw new InvalidOperationException("本机未找到该应用，请人工打开。");
-            using var appProcess = Process.Start(new ProcessStartInfo(file) { UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory });
+            var start = new ProcessStartInfo(file) { UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory };
+            if (app == "word") start.ArgumentList.Add("/w");
+            if (app == "excel") start.ArgumentList.Add("/x");
+            using var appProcess = Process.Start(start);
         }
         catch (System.ComponentModel.Win32Exception) { throw new InvalidOperationException("应用未启动，请人工打开。"); }
     }

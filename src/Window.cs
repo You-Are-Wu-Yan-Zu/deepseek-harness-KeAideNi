@@ -25,22 +25,22 @@ internal sealed partial class DeskWindow : Form
     }
     public DeskWindow(string? owner, bool live = false)
     {
-        tag = owner; liveCheck = live;
+        tag = owner; liveCheck = live; view = ViewOptions.Load();
         FormBorderStyle = FormBorderStyle.None;
         Text = Program.DisplayName;
         Font = PaintKit.Font(14); BackColor = Fog;
         AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi; MinimumSize = new Size(780, 495);
         var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
-        int width = Math.Min(1152, Math.Min(area.Width - 64, (area.Height - 64) * 8 / 5));
+        int width = Math.Min(1152, Math.Min(area.Width - 64, (area.Height - 64) * view.Width / view.Height));
         SetUpFrame();
-        ClientSize = new Size(width, width * 5 / 8); StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(width, width * view.Height / view.Width); StartPosition = FormStartPosition.CenterScreen;
         ClientSize += Padding.Size;
         surface.Controls.Add(message);
         Controls.Add(surface);
         SetUpToolbar();
         retry.Click += (_, _) => { if (childId > 0 && !connectionFailed) Pair(childId); else OpenDesktop(); };
         start.Click += (_, _) => Resume(true);
-        take.Click += (_, _) => TakeOver();
+        take.Click += (_, _) => { if (gate.State == "waiting") PauseTask(); else TakeOver(); };
         stop.Click += (_, _) => Halt();
         timeout.Tick += async (_, _) => { CheckTime(); await CheckPeer(); };
         FormClosing += (_, _) =>
@@ -70,15 +70,25 @@ internal sealed partial class DeskWindow : Form
     {
         if (quitting) return;
         UpdateFrameColor();
-        bool canPair = tag != null && taskOpen && childId > 0 && desk == null && !pairing;
+        bool canPair = tag != null && taskOpen && gate.State == "waiting" && childId > 0 && desk == null && !pairing;
         retry.Visible = connectionFailed || canPair;
         retry.Text = canPair ? "重新共享" : "重新连接";
-        start.Visible = taskOpen && desk != null && gate.State != "agent";
+        start.Visible = taskOpen && gate.State == "paused" && !connectionFailed;
         start.Enabled = !busy && tag != null;
-        take.Visible = desk != null && gate.State == "agent";
+        take.Visible = taskOpen && !connectionFailed && (gate.State is "agent" or "waiting");
         stop.Visible = desk != null;
-        message.Visible = windows == null || connectionFailed;
-        if (message.Visible) { message.Text = note; message.BringToFront(); }
+        // The live runner used to disconnect while the child still said
+        // "click to take over". Show the handback on the host, independently
+        // of the last RDP frame. Regular Harness tasks keep the full desktop.
+        bool handedBack = liveCheck && !taskOpen && gate.State == "human" && !connectionFailed;
+        message.Visible = windows == null || connectionFailed || handedBack;
+        if (message.Visible)
+        {
+            message.Text = handedBack
+                ? "本机联调 · 控制已交还\r\n\r\n输入、接管和恢复检查已结束，无需再点击。\r\n测试窗口将在约 15 秒后断开，不会注销 Windows。"
+                : note;
+            message.BringToFront();
+        }
         hints.SetToolTip(grip, "拖动窗口 · 双击切换最大化\n" + note);
         if (connectionFailed || canPair) ShowToolbar();
     }

@@ -1,7 +1,7 @@
 {
   "name": "@local/aivd-desk",
   "displayName": "屏幕面前可爱的你记得开心一点",
-  "version": "0.6.4",
+  "version": "0.7.0",
   "type": "module",
   "private": true,
   "description": "屏幕面前可爱的你记得开心一点 · DeepSeek Harness 本机虚拟桌面插件",

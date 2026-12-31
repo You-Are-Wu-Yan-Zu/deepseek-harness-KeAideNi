@@ -33,13 +33,13 @@ internal sealed class DesktopFiles : IDisposable
     }
     public void Dispose() { changes?.Dispose(); refresh.Dispose(); }
     public static bool Valid(string? name, string? text) =>
-        name is { Length: >= 5 and <= 100 } && name == name.Trim() &&
-        Regex.IsMatch(name, @"\A[\p{L}\p{N} _（）()\-]+\.(txt|md)\z", RegexOptions.IgnoreCase) &&
+        name is { Length: >= 4 and <= 100 } && name == name.Trim() &&
+        Regex.IsMatch(name, @"\A[\p{L}\p{N} _（）()\-]+\.(txt|md|csv|tsv|json|log)\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) &&
         !Regex.IsMatch(name, @"\A(?:CON|AUX|PRN|NUL|COM[0-9¹²³]|LPT[0-9¹²³]) *\.", RegexOptions.IgnoreCase) &&
-        !name.Contains(" .") && text is { Length: > 0 and <= 3000 } && !text.Contains('\0');
+        !name.Contains(" .") && text is { Length: > 0 and <= 32000 } && !text.Contains('\0');
     public static void Create(string? name, string? text)
     {
-        if (!Valid(name,text) || string.IsNullOrEmpty(Location)) throw new InvalidOperationException("请指定一个新建的桌面文本或 Markdown 文件名。");
+        if (!Valid(name,text) || string.IsNullOrEmpty(Location)) throw new InvalidOperationException("请指定新的桌面文本文件名，支持 txt、md、csv、tsv、json、log。");
         string path = Path.Combine(Location, name!);
         try
         {

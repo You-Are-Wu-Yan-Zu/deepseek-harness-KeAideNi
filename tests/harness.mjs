@@ -18,10 +18,11 @@ ctx.provide('attachments',{saveImage(){throw Error('This check must not receive 
 ctx.plugin(ToolsService);ctx.plugin(Native)
 const plug=await import(new URL('../index.js',import.meta.url))
 const fork=ctx.plugin(plug)
-const agent={id:'check-05'}, other={id:'other'}
+const events=[]
+const agent={id:'check-05',session:{snapshotEvents:()=>events}}, other={id:'other'}
 const first=createScope(ctx,agent),second=createScope(ctx,other)
 agent.ctx=first.ctx; other.ctx=second.ctx
-const ask=(op,args={},who=agent)=>ctx.tools.get('desk_'+op,who).execute(args,{agent:who,signal:new AbortController().signal})
+const ask=(op,args={},who=agent,signal=new AbortController().signal)=>ctx.tools.get('desk_'+op,who).execute(args,{agent:who,signal})
 const open=process.argv.includes('--connect') || process.argv.includes('--occupied')
 try {
   for(let i=0;i<100;i++){
@@ -42,7 +43,7 @@ try {
     assert.equal(s.task,task)
     assert.ok(!ctx.tools.get('computer_screenshot',agent))
     assert.ok(ctx.tools.get('computer_screenshot',other))
-    for(let i=0;i<80 && s.connection==='connecting';i++){
+    for(let i=0;i<250 && s.connection==='connecting';i++){
       await delay(400);s=await ask('status')
     }
     console.log('Local desktop:',s)
@@ -56,6 +57,25 @@ try {
     await assert.rejects(ask('observe'),/共享|暂停|用户操作/)
     await assert.rejects(ask('status',{},other),/另一个/)
     await assert.rejects(ask('observe',{},other),/另一个/)
+    if(!process.argv.includes('--occupied')){
+      const cancel=new AbortController()
+      const waiting=ask('wait')
+      const status=ask('status',{},agent,cancel.signal)
+      cancel.abort()
+      await assert.rejects(status,/查询已取消/)
+      assert.ok((await ask('status')).pairing)
+      assert.equal((await ask('pause')).state,'paused')
+      const paused=await waiting
+      assert.equal(paused.state,'paused')
+      assert.equal(paused.pairing,false)
+      assert.equal((await ask('resume')).state,'paused')
+      await delay(75)
+      events.push({type:'user/message',time:Date.now(),data:{source:{kind:'user'},role:'user',content:[{type:'text',text:'继续刚才的操作'}]}})
+      const resumed=await ask('resume')
+      assert.equal(resumed.state,'waiting')
+      assert.ok(resumed.pairing)
+      console.log('Isolated cancellation, pause during pairing and fresh resume: OK')
+    }
     const done=await ask('finish')
     assert.equal(done.task,null)
     assert.ok(!done.taskOpen && !done.pairing)
@@ -72,9 +92,19 @@ try {
     }
     console.log('Repeated task, listener and task scope: OK')
     await assert.rejects(ask('observe'),/共享|暂停|用户操作/)
+    await ask('finish')
     await first.dispose()
     assert.equal((await ask('status',{},other)).state,'closed')
     assert.ok(ctx.tools.get('computer_screenshot',other))
+    if(!process.argv.includes('--occupied')){
+      let next=await ask('open',{task:'新对话重新连接，不共享'},other)
+      for(let i=0;i<250&&next.connection==='connecting';i++){await delay(400);next=await ask('status',{},other)}
+      assert.equal(next.connection,'connected',next.next)
+      assert.ok(next.pairing && next.state==='waiting')
+      await second.dispose()
+      assert.equal((await ask('status')).state,'closed')
+      console.log('Immediate transfer to a new conversation after finish + dispose: OK')
+    }
     remove()
     assert.equal((await ask('stop')).state,'closed')
     await assert.rejects(ask('observe'),/desk_open/)

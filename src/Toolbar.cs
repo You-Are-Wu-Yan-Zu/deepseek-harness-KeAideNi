@@ -32,7 +32,9 @@ internal sealed partial class DeskWindow
     }
     void SetUpToolbar()
     {
-        header.Controls.AddRange([grip, retry, start, take, stop, shrink, expand, resize, exit]);
+        header.Controls.AddRange([grip, retry, start, take, stop, settings, shrink, expand, resize, exit]);
+        hints.SetToolTip(settings, "分辨率与剪贴板 · 打开设置将暂停助手");
+        settings.Click += (_, _) => ConfigureView();
         Controls.Add(header);
         header.BringToFront();
         header.SizeChanged += (_, _) => PositionToolbar();
@@ -106,7 +108,7 @@ internal sealed partial class DeskWindow
             Math.Abs(at.X - ClientSize.Width / 2) <= LogicalToDeviceUnits(105);
         if (header.Visible)
         {
-            if (connectionFailed || resize.Capture || edge || (over && header.Bounds.Contains(at))) hideAfter = now + 450;
+            if (connectionFailed || (liveCheck && gate.State == "paused") || resize.Capture || edge || (over && header.Bounds.Contains(at))) hideAfter = now + 450;
             else if (now >= hideAfter) header.Hide();
             hoverSince = 0;
         }

@@ -52,6 +52,20 @@ internal sealed partial class DeskWindow
             FullView(paired, remote);
             if (paired.surface.Size != original) throw new Exception("Restore changed the desktop size");
         }
+        using (var live = new DeskWindow("check", live: true) { Opacity = 0, ShowInTaskbar = false })
+        {
+            live.Show();
+            var remote = new WindowsView();
+            live.windows = remote;
+            live.surface.Controls.Add(remote);
+            remote.Prepare();
+            live.Change("human", "Test");
+            if (!live.message.Visible || !live.message.Text.Contains("已交还") ||
+                live.surface.Controls.GetChildIndex(live.message) != 0 || live.message.Bounds != live.surface.ClientRectangle)
+                throw new Exception("Live handback hidden by the child desktop");
+            live.Change("agent", "Test");
+            FullView(live, remote);
+        }
         // Send only in-process messages to the isolated view. Keep the user's
         // real cursor, active session and desktop untouched.
         void Input(Control target, int kind, int x, int y)
@@ -89,6 +103,25 @@ internal sealed partial class DeskWindow
             throw new Exception("Unexpected permission");
         }
         w.Resume(true); ShouldBlock(w.gate.RequireAgent);
+        if (ViewOptions.Parse("{}") != ViewOptions.Default || ViewOptions.Parse("{") != ViewOptions.Default ||
+            ViewOptions.Parse("""{"width":1,"height":2,"clipboard":true}""").Clipboard ||
+            ViewOptions.Parse("""{"width":1920,"height":1080,"clipboard":true}""") != new ViewOptions(1920,1080,true))
+            throw new Exception("Invalid view preference handling");
+        foreach (var name in new[] { "a.md", "记.md", "a.txt", "表格.CSV", "清单.tsv", "日志.log", "配置.json" })
+            if (!DesktopFiles.Valid(name, new string('字',32000))) throw new Exception("File rejected: "+name);
+        if (DesktopFiles.Valid("报告.txt",new string('字',32001)) || DesktopFiles.Valid("表.EXE","x"))
+            throw new Exception("Invalid file accepted");
+        var editor = shot with { App = "Notepad" };
+        new Request("date","type",Text:"20261230").Validate(editor);
+        new Request("date","type",Text:"2026").Validate(shot with { App = "EXCEL" });
+        new Request("word","type",Text:"第一行\r\n第二行👩‍💻",Mode:"document").Validate(editor);
+        new Request("long","type",Text:new string('a',2000)).Validate(editor);
+        ShouldBlock(() => new Request("long","type",Text:new string('a',2001)).Validate(editor));
+        ShouldBlock(() => new Request("digits","type",Text:"2026").Validate(shot));
+        ShouldBlock(() => new Request("lines","type",Text:"多\n行",Mode:"document").Validate(shot));
+        ShouldBlock(() => new Request("lines","type",Text:"多\n行").Validate(editor));
+        ShouldBlock(() => new Request("password","type",Text:"验‍证码").Validate(editor));
+        VerifyFrames(ShouldBlock);
         w.Change("agent", "Test");
         var token = w.gate.Issue(shot);
         w.Change("human", "Test"); ShouldBlock(w.gate.RequireAgent);
@@ -108,5 +141,30 @@ internal sealed partial class DeskWindow
         if (!DesktopFiles.Valid("会议纪要.txt", "第一行\n第二行") || DesktopFiles.Valid("..\\test.txt", "content") || DesktopFiles.Valid("NUL.txt", "content")) throw new Exception("Desktop file validation failed");
         w.ReleaseShare("stopped", "end"); ShouldBlock(() => w.gate.Set("agent"));
         Console.WriteLine("PASS: takeover / stale frame and message denied / idle expiry / pending cancellation / desktop files / stop");
+    }
+    static void VerifyFrames(Action<Action> block)
+    {
+        using var image = new Bitmap(1440,900);
+        using (var g = Graphics.FromImage(image)) { g.Clear(Color.White); g.FillRectangle(Brushes.Gray, 10,10,100,60); }
+        image.SetPixel(246,246,Color.Red);
+        var frame = Shot.Make(image,"1","test",true) with {
+            Windows = [new(1,"test","source",new Rectangle(0,0,600,750),true),
+                       new(2,"test","destination",new Rectangle(600,0,600,750),false)] };
+        var drag = new Request("drag","drag",X:200,Y:200,ToX:900,ToY:500,TargetWindow:2);
+        frame.Check(frame,drag);
+        block(()=>frame.Check(frame,drag with { TargetWindow = 1 }));
+        block(()=>frame.Check(frame with { Focus = "other" },drag));
+        var zoom = new Request("zoom","zoom",X:200,Y:200,Width:50,Height:50,Detail:"native");
+        using var crop = frame.NativeCrop(zoom).Bitmap();
+        if (crop.Size != new Size(60,60) || crop.GetPixel(6,6).ToArgb()!=Color.Red.ToArgb()) throw new Exception("Original detail lost");
+        block(()=>frame.NativeCrop(zoom with { X=0, Y=0, Width=1200, Height=750 }));
+        if (System.Text.Json.JsonSerializer.Serialize(frame,Program.Json).Contains("nativePng")) throw new Exception("Original not local");
+        foreach (Point pt in new[] { new Point(240,240),new Point(1080,600) })
+        {
+            using var changed = (Bitmap)image.Clone();
+            using (var g = Graphics.FromImage(changed)) g.FillRectangle(Brushes.Black,pt.X-30,pt.Y-20,60,40);
+            var after = Shot.Make(changed,"1","test");
+            block(()=>frame.Check(after,drag));
+        }
     }
 }

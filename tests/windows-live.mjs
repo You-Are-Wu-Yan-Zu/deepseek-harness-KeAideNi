@@ -57,7 +57,7 @@ try{
     log('childClosed')
   } else {
   if(pre.session!==pre.console || pre.console<1) throw Error('未找到交互会话。')
-  if(!registryOnly && pre.childQueryError) throw Error('无法确认现有子会话，Windows 错误 '+pre.childQueryError)
+  if(!registryOnly && pre.childQueryError && !pre.childMissing) throw Error('无法确认现有子会话，Windows 错误 '+pre.childQueryError)
   stage='harness'
   const req=createRequire(resolve(process.argv.slice(2).find(x=>!x.startsWith('--'))??'D:/deepseek harness','resources/app/dsh/package.json'))
   const lib=id=>import(pathToFileURL(req.resolve('@deepseek-ai/'+id)))
@@ -82,7 +82,16 @@ try{
     throw Error('等待 Harness 工具注册超时。')
   }
   await waitRegistry(false)
-  ctx.plugin({name:'aivd-live',inject:['tools','attachments'],apply:applyLiveCheck})
+  let delayed
+  ctx.plugin({name:'aivd-live',inject:['tools','attachments'],apply(plugin){
+    applyLiveCheck({tools:plugin.tools,effect:f=>plugin.effect(f),attachments:{
+      async saveImage(req){
+        const value=await plugin.attachments.saveImage(req)
+        if(delayed){delayed.ready.resolve();await delayed.release.promise}
+        return value
+      }
+    }})
+  }})
   await waitRegistry(true)
   const events=[]
   const message=(text,kind='user')=>events.push({type:'user/message',time:Date.now(),
@@ -102,26 +111,85 @@ try{
   assert.ok(h.childActive&&h.child>0&&h.child!==h.console&&ready.source===`Windows  ·  子会话 ${h.child}`)
   log('verifiedChild',{session:h.child,console:h.console})
   assert.equal(ready.desktopFiles,'shared')
+  const waitOnEarlyTakeover=async()=>{
+    const s=await read()
+    if(s.state!=='paused')return false
+    log('waitingForManualResume',{stage})
+    console.log('测试提前被接管，已暂停。需要继续时，请点窗口顶部「继续」。')
+    await waitFor('agent',240)
+    log('manuallyResumed',{stage})
+    return true
+  }
   const observe=async()=>{
-    const r=await ask('observe')
+    let r
+    for(let attempt=0;;attempt++){
+      try {r=await ask('observe');break}
+      catch(error){
+        if(await waitOnEarlyTakeover())continue
+        if(attempt>=3 || !/窗口发生变化|焦点已变化|画面或焦点暂时不可用|请在子桌面选中一个应用/.test(error.message) ||
+           (await read()).state!=='agent')throw error
+        await delay(850)
+      }
+    }
     assert.ok(r.source===ready.source && r.app===displayName && r.target?.session===h.child)
     assert.ok(r.image.attachmentId && r.image.width===r.width && r.image.height===r.height)
     log('frame',{width:r.width,height:r.height,bytes:r.image.bytes,typed:r.target.typed,clicked:r.target.clicked})
     return r
   }
+  // A newly restored shell and the consent dialog can still be animating.
+  // Only this explicit pre-commit refusal guarantees that no input was sent.
+  async function checkedAction(op,previous,input){
+    for(let attempt=0;;attempt++){
+      let result
+      try { result=await ask(op,{frame:previous.frame,...input}) }
+      catch(error){
+        if(attempt>=3)throw error
+        if(/用户已接管，取消动作|共享已暂停/.test(error.message)){
+          if(!await waitOnEarlyTakeover())throw error
+        }else if(!error.message.includes('画面已有变化，请重新观察') || (await read()).state!=='agent')throw error
+        log('preCommitRefused',{op})
+        await delay(900)
+        const fresh=await observe()
+        assert.equal(fresh.target.typed,previous.target.typed)
+        assert.equal(fresh.target.clicked,previous.target.clicked)
+        assert.equal(fresh.target.caret,previous.target.caret)
+        assert.equal(fresh.target.x,previous.target.x)
+        assert.equal(fresh.target.y,previous.target.y)
+        previous=fresh
+        continue
+      }
+      if(!result.sent || result.target || op==='save_text'||op==='click')return result
+      const state=await read()
+      log('noActionImage',{op,state:state.state,observation:result.observation,step:result.step})
+      if(state.state!=='agent'&&!await waitOnEarlyTakeover())throw Error('操作后已结束。未重复发送输入。')
+      await delay(750)
+      const fresh=await observe()
+      assert.equal(fresh.step,result.step)
+      return {...fresh,sent:true}
+    }
+  }
   stage='firstFrame'
+  await delay(1800)
   const first=await observe()
   assert.ok(!first.target.typed&&!first.target.clicked)
   const patch=await ask('zoom',{frame:first.frame,x:first.target.x-32,y:first.target.y-32,width:64,height:64})
   assert.equal(patch.image.width,64);assert.equal(patch.image.height,64)
   assert.equal(patch.frame,first.frame)
   log('cropVerified')
+  const x0=first.target.x-32,y0=first.target.y-32
+  const native=await ask('zoom',{frame:first.frame,x:x0,y:y0,width:64,height:64,detail:'native'})
+  assert.equal(native.frame,first.frame)
+  assert.equal(native.image.width,Math.ceil((x0+64)*first.nativeWidth/first.width)-Math.floor(x0*first.nativeWidth/first.width))
+  assert.equal(native.image.height,Math.ceil((y0+64)*first.nativeHeight/first.height)-Math.floor(y0*first.nativeHeight/first.height))
+  log('nativeCropVerified',{width:native.width,height:native.height,desktopWidth:first.nativeWidth,desktopHeight:first.nativeHeight})
   stage='type'
-  const typed=await ask('type',{frame:first.frame,text:'你好，子桌面'})
+  const typed=await checkedAction('type',first,{text:'你好，子桌面'})
   assert.ok(typed.sent && typed.image && typed.frame!==first.frame && typed.target.typed)
-  const home=await ask('key',{frame:typed.frame,key:'Home'})
+  stage='home'
+  const home=await checkedAction('key',typed,{key:'Home'})
   assert.equal(home.target.caret,0)
-  const end=await ask('key',{frame:home.frame,key:'End'})
+  stage='end'
+  const end=await checkedAction('key',home,{key:'End'})
   assert.equal(end.target.caret,'你好，子桌面'.length)
   log('feedbackLoopVerified',{steps:end.step,visibleControls:first.controls.length})
   stage='desktopFile'
@@ -134,14 +202,19 @@ try{
   assert.ok(!existsSync(location))
   let created=false
   try {
-    const saved=await ask('save_text',{frame:end.frame,fileName,text})
+    const saved=await checkedAction('save_text',end,{fileName,text})
     created=saved.sent===true
+    log('fileFeedback',{sent:created,frame:!!saved.frame,observation:saved.observation,state:saved.state,
+      shared:saved.desktopFiles==='shared',verified:saved.desktopContentVerified})
     assert.equal(saved.createdFile,fileName)
     assert.equal(saved.desktopFiles,'shared')
     assert.equal(saved.desktopContentVerified,true)
     assert.equal(readFileSync(location,'utf8'),text)
     log('sharedFileVerified',{child:h.child,readFromConsole:h.console})
-    await assert.rejects(ask('save_text',{frame:saved.frame,fileName,text}),/同名/)
+    await delay(950)
+    const current=await observe()
+    assert.ok(current.target.typed && !current.target.clicked)
+    await assert.rejects(checkedAction('save_text',current,{fileName,text}),/同名/)
     assert.equal(readFileSync(location,'utf8'),text)
     log('overwriteRejected')
   } finally {
@@ -168,8 +241,9 @@ try{
   log('targetStable')
   stage='click'
   const {x,y}=second.target
-  const clicked=await ask('click',{frame:second.frame,x,y,button:'left'})
-  assert.ok(clicked.sent && (clicked.target?.clicked || clicked.state==='paused'))
+  const clicked=await checkedAction('click',second,{x,y,button:'left'})
+  assert.ok(clicked.sent)
+  if(clicked.target) assert.ok(clicked.target.clicked)
   log('clickFeedback',{steps:clicked.step,interrupted:!clicked.image})
   stage='takeover'
   console.log('请先移动鼠标，再单击测试框空白处，看到“已接管”后停下。')
@@ -195,7 +269,14 @@ try{
   assert.ok(third.target.clicked && third.target.typed && second.image.attachmentId!==third.image.attachmentId)
   log('clickVerified')
   stage='pause'
-  assert.equal((await ask('pause')).state,'paused')
+  delayed={ready:Promise.withResolvers(),release:Promise.withResolvers()}
+  const inFlight=ask('observe')
+  try {
+    await Promise.race([delayed.ready.promise,inFlight.then(()=>{throw Error('预期延迟交图')})])
+    assert.equal((await ask('pause')).state,'paused')
+  } finally { delayed.release.resolve(); delayed=undefined }
+  await assert.rejects(inFlight,/失效/)
+  log('lateFrameRejected',{delay:'heldLocalAttachment'})
   await assert.rejects(ask('observe'),/共享|暂停|用户操作/)
   log('pauseVerified')
   const done=await ask('finish')
@@ -211,6 +292,20 @@ try{
   assert.equal((await ask('finish')).state,'human')
   log('reusedSession',{source:'simulatedUserEvent'})
   log('finishedTask')
+  // Keep the result readable with control already returned. Only check
+  // status here; never capture, send input or reconnect during the hold.
+  stage='handback'
+  const holdStarted=performance.now()
+  log('handbackHoldStarted',{seconds:15})
+  console.log('控制已交还。测试窗口保留约 15 秒后断开，无需再点击。')
+  while(performance.now()-holdStarted<15000){
+    await delay(500)
+    const s=await ask('status')
+    if(s.state==='closed')break
+    assert.equal(s.state,'human')
+    assert.ok(!s.taskOpen && !s.continuous)
+  }
+  log('handbackEnded',{elapsedMs:Math.round(performance.now()-holdStarted)})
   stage='stop'
   assert.equal((await ask('stop')).state,'closed')
   await assert.rejects(ask('observe'),/desk_open/)
