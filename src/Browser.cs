@@ -28,15 +28,44 @@ internal static class Browser
             return uri.AbsoluteUri;
         throw new InvalidOperationException("浏览器只接受不带账号密码的完整 http 或 https 网址。");
     }
-    internal static ProcessStartInfo Options(string executable, int child, string local, string? url)
+    internal static string Profile(string local,string family,SystemDesk.Login login)
+    {
+        if(!Path.IsPathFullyQualified(local) || !login.Valid || family is not ("Edge" or "Chrome"))
+            throw new InvalidOperationException("无法核实子桌面登录，未使用旧浏览器数据。");
+        return Path.Combine(local,"AivdDesk","Browsers",family,$"Login-{login.Id}-{login.Started:X16}");
+    }
+    internal static bool ClearEndedProfile(SystemDesk.Login login)
+    {
+        var local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if(!login.Valid || !Path.IsPathFullyQualified(local))return false;
+        bool clean=true;
+        foreach(string family in new[]{"Edge","Chrome"})
+        {
+            var path=Profile(local,family,login);
+            try
+            {
+                if(!Directory.Exists(path))continue;
+                // Only this login's exact directory. Do not traverse a
+                // redirected root, a junction or another user's profile.
+                var folder=new DirectoryInfo(path);
+                var root=Path.GetFullPath(Path.Combine(local,"AivdDesk","Browsers",family));
+                if(folder.Parent?.FullName!=root || folder.FullName!=path) return false;
+                for(var d=folder; d!=null && d.FullName!=local; d=d.Parent)
+                    if((d.Attributes&FileAttributes.ReparsePoint)!=0)return false;
+                folder.Delete(recursive:true);
+            }
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException) { clean=false; }
+        }
+        return clean;
+    }
+    internal static ProcessStartInfo Options(string executable, SystemDesk.Login login, string local, string? url)
     {
         string family = Path.GetFileName(executable).ToLowerInvariant() switch
         {
             "msedge.exe" => "Edge", "chrome.exe" => "Chrome",
             _ => throw new InvalidOperationException("请使用 Edge 或 Chrome。")
         };
-        if (!Path.IsPathFullyQualified(local) || child < 1) throw new InvalidOperationException("找不到子桌面浏览器数据目录。");
-        string profile = Path.Combine(local,"AivdDesk","Browsers",family,"Session-"+child);
+        string profile = Profile(local,family,login);
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory };
         start.ArgumentList.Add("--user-data-dir=" + profile);
         start.ArgumentList.Add("--no-first-run");
@@ -82,7 +111,7 @@ internal static class Browser
             if (policy?.GetValue("UserDataDir") is string { Length: > 0 })
                 throw new InvalidOperationException("系统策略固定了浏览器数据目录，无法保证窗口留在子桌面。请选择其他浏览器。");
         }
-        var options = Options(file,here,Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),url);
+        var options = Options(file,SystemDesk.ReadLogin(here),Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),url);
         using var browser = Process.Start(options) ?? throw new InvalidOperationException("Windows 未启动浏览器。");
         return Path.GetFileNameWithoutExtension(file);
     }

@@ -11,6 +11,44 @@ internal static class SystemDesk
     [DllImport("kernel32.dll")] static extern int WTSGetActiveConsoleSessionId();
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSQuerySessionInformationW(IntPtr server, int id, int key, out IntPtr value, out int bytes);
     [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr memory);
+    // WTSINFOW (WTSSessionInfo), Windows x64. The logon time is stable
+    // across disconnects, unlike the connection time or a recycled ID.
+    [StructLayout(LayoutKind.Explicit,Size=216)]
+    struct SessionInfo
+    {
+        [FieldOffset(0)] public int State;
+        [FieldOffset(4)] public int Id;
+        [FieldOffset(200)] public long LogonTime;
+    }
+    internal readonly record struct Login(int Id,long Started)
+    {
+        public bool Valid => Id>0 && Started>0;
+        public bool IsCurrentChild(int here,int console,int current,Login active) =>
+            Valid && here>0 && here==console && Id!=console && Id==current && this==active;
+    }
+    internal static Login ReadLogin(int id,bool activeOnly=true)
+    {
+        if(id<=0 || !WTSQuerySessionInformationW(0,id,24,out var ptr,out var size))return default;
+        try
+        {
+            if(ptr==0 || size!=Marshal.SizeOf<SessionInfo>())return default;
+            var data=Marshal.PtrToStructure<SessionInfo>(ptr);
+            return data.Id==id && data.LogonTime>0 && (!activeOnly || data.State==0)
+                ? new(id,data.LogonTime) : default;
+        }
+        finally { WTSFreeMemory(ptr); }
+    }
+    [DllImport("wtsapi32.dll",SetLastError=true)]
+    static extern bool WTSLogoffSession(nint server,int session,bool wait);
+    // Called exclusively from the local close dialog. A model request,
+    // disconnect, expiry or ordinary Harness exit cannot choose this path.
+    internal static void EndDisplayedLogin(Login shown)
+    {
+        if(!OnDefaultDesktop || !Active(Here) || !shown.IsCurrentChild(Here,ConsoleId,Child,ReadLogin(shown.Id)))
+            throw new InvalidOperationException("子桌面已变化，未注销。请回到已连接的子桌面再试。");
+        if(!WTSLogoffSession(0,shown.Id,false))
+            throw new InvalidOperationException($"Windows 未能注销子桌面（{Marshal.GetLastWin32Error()}）。请在子桌面的开始菜单中选择注销。");
+    }
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern nint GetThreadDesktop(uint id);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(nint h, int kind, StringBuilder name, uint size, out uint need);
@@ -76,7 +114,7 @@ internal static class Program
         try { return Run(args); }
         catch (Exception ex)
         {
-            if (args.Length == 0 || args is ["--child-browser"] or ["--desktop-edge",..]) MessageBox.Show(ex.Message, DisplayName);
+            if (args.Length == 0 || args is ["--child-browser"] or ["--desktop-edge",..]) PaintKit.Notice(ex.Message);
             else Console.Error.WriteLine(ex.GetType().Name + ": " + ex.Message);
             return 1;
         }
@@ -86,12 +124,12 @@ internal static class Program
         if (args is ["--fit-display"])
         {
             var result = DesktopLayout.Fit();
-            MessageBox.Show(result switch {
+            PaintKit.Notice(result switch {
                 DesktopLayout.Result.Outside => "请在已连接的本机子桌面里运行显示修复。",
                 DesktopLayout.Result.Adjusted => "已将动态壁纸调整到当前子桌面的完整尺寸。",
                 DesktopLayout.Result.Unconfirmed => "未能确认壁纸已铺满。请检查子桌面里的壁纸程序。",
                 _ => "没有发现可自动调整的旧尺寸壁纸。"
-            }, DisplayName);
+            });
             return 0;
         }
         if (args is ["--child-browser"] or ["--desktop-edge"] or ["--desktop-edge", "desktop" or "taskbar"])

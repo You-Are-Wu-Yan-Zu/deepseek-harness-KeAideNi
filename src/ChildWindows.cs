@@ -125,6 +125,30 @@ internal sealed partial class ChildShare
         return windows;
     }
     internal static readonly string[] LaunchNames = ["notepad","calculator","paint","explorer","charmap","word","excel","powerpoint","browser","edge","chrome"];
+    const string PaintFamily = "Microsoft.Paint_8wekyb3d8bbwe";
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int GetPackagesByPackageFamily(string family, ref uint count, nint names, ref uint length, nint buffer);
+    static bool PackagedPaint()
+    {
+        uint count=0, length=0;
+        // Query the current user's package registration, not a writable PATH alias.
+        return GetPackagesByPackageFamily(PaintFamily,ref count,0,ref length,0)==122 && count>0 && length>0;
+    }
+    internal static bool CanLaunch(string app) =>
+        File.Exists(ProgramFile(app)) || (app=="paint" && PackagedPaint());
+    [ComImport, Guid("2E941141-7F97-4756-BA1D-9DECDE894A3D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IApplicationActivationManager
+    {
+        void ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appId,
+            [MarshalAs(UnmanagedType.LPWStr)] string? arguments, uint options, out uint processId);
+    }
+    static void LaunchPackagedPaint()
+    {
+        var type=Type.GetTypeFromCLSID(new Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C"),true)!;
+        var manager=(IApplicationActivationManager)Activator.CreateInstance(type)!;
+        try { manager.ActivateApplication(PaintFamily+"!App",null,0,out _); }
+        finally { Marshal.ReleaseComObject(manager); }
+    }
     static string? OfficeProgram(string file)
     {
         foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
@@ -175,6 +199,13 @@ internal sealed partial class ChildShare
         try
         {
             if (Browser.IsBrowser(app)) { Browser.Launch(app,url); return; }
+            if (app=="paint" && !File.Exists(file) && PackagedPaint())
+            {
+                try { LaunchPackagedPaint(); }
+                catch (Exception ex) when (ex is COMException or InvalidCastException or TypeLoadException)
+                { throw new InvalidOperationException("Windows 未能启动画图。请检查画图是否安装正常，勿在其他窗口输入命令。"); }
+                return;
+            }
             if (!File.Exists(file)) throw new InvalidOperationException("本机未找到该应用，请人工打开。");
             var start = new ProcessStartInfo(file) { UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory };
             if (app == "word") start.ArgumentList.Add(document == null ? "/w" : "/n");

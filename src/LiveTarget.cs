@@ -6,7 +6,7 @@ internal sealed class LiveTarget : Form
 {
     const string Sample = "你好，子桌面";
     readonly TextBox editor = new() { Dock = DockStyle.Top, MaxLength = 20, Font = PaintKit.Font(25), ImeMode = ImeMode.Disable };
-    readonly Button verify = new() { Text = "等待本机测试点击", Dock = DockStyle.Bottom, Height = 110, BackColor = PaintKit.Mint, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+    readonly Button verify = PaintKit.Style(new Button { Text = "等待本机测试点击", Dock = DockStyle.Bottom, Height = 110 }, PaintKit.Blue);
     readonly Label status = new() { Text = "正在自动测试，暂时不用操作。", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
     bool clicked;
     public LiveTarget()
@@ -15,7 +15,7 @@ internal sealed class LiveTarget : Form
         Font = PaintKit.Font(18); BackColor = PaintKit.Fog; ForeColor = PaintKit.Ink;
         StartPosition = FormStartPosition.CenterScreen; FormBorderStyle = FormBorderStyle.FixedDialog;
         ClientSize = new Size(570, 335); Padding = new Padding(24); MaximizeBox = MinimizeBox = false;
-        verify.FlatAppearance.MouseOverBackColor = verify.FlatAppearance.MouseDownBackColor = PaintKit.Mint;
+        verify.FlatAppearance.MouseOverBackColor = verify.FlatAppearance.MouseDownBackColor = PaintKit.Blue;
         Controls.AddRange([status, editor, verify]);
         editor.TextChanged += (_, _) =>
         {

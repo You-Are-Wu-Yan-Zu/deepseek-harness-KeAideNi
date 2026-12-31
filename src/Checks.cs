@@ -9,6 +9,18 @@ internal sealed partial class DeskWindow
         var previous = new Rectangle(0, 0, 1440, 900);
         var monitor = new Rectangle(0, 0, 2560, 1600);
         var saved = ViewOptions.Parse("""{"width":1920,"height":1080,"clipboard":true}""");
+        foreach(bool verified in new[]{false,true})
+        {
+            using var dialog=CloseOptions(verified,false);
+            dialog.Opacity=0;
+            dialog.Show();dialog.PerformLayout();
+            var choices=dialog.Controls.OfType<Button>().ToArray();
+            if(choices.Length!=3 || choices.Any(b=>!dialog.ClientRectangle.Contains(b.Bounds)) ||
+                choices.Single(b=>b.Text=="全新开始").Enabled!=verified ||
+                choices.Single(b=>b.Text=="保留现场").DialogResult!=DialogResult.No ||
+                dialog.CancelButton?.DialogResult!=DialogResult.Cancel || dialog.AcceptButton!=null)
+                throw new Exception("Unsafe close dialog");
+        }
         if (saved.ForDisplay(monitor.Size).Size != monitor.Size || !saved.ForDisplay(monitor.Size).Clipboard ||
             (saved with { FitScreen=false }).ForDisplay(monitor.Size).Size != fullHD.Size ||
             !DesktopLayout.Stale(monitor,monitor,fullHD) || !DesktopLayout.Stale(fullHD,fullHD,monitor))
@@ -165,6 +177,7 @@ internal sealed partial class DeskWindow
         VerifyTasks(ShouldBlock);
         VerifyReconnect(ShouldBlock);
         VerifyRememberedConversation();
+        VerifyLoginSharing();
         w.Change("agent", "Test");
         var token = w.gate.Issue(shot);
         w.Change("human", "Test"); ShouldBlock(w.gate.RequireAgent);
@@ -202,6 +215,27 @@ internal sealed partial class DeskWindow
         if (deny.Any(h=>h.Matches(initial,ended,now)) || next.Matches(initial with {CheckOnly=true},ended,now) ||
             next.Matches(initial,ended,now+300000) || next.Matches(next,ended,now))
             throw new Exception("An unrelated or stale request matched a remembered conversation");
+    }
+    static void VerifyLoginSharing()
+    {
+        const long now=20_000_000, since=now-1300;
+        var old=new Wire.Hello(5,false,"first",null,"desktop",false,Guid.NewGuid().ToString("D"),now-7200000,320);
+        var home=new Wire.LoginGrant(old,"Harness.exe",1);
+        var next=old with { Owner="second",HarnessPid=604,Conversation=Guid.NewGuid().ToString("D"),RequestedAt=now-25 };
+        if (Wire.ParentOf(Environment.ProcessId)<=0 || !home.Accepts(next,"Harness.exe",1,since,now) ||
+            home.Accepts(next,"Other.exe",1,since,now) || home.Accepts(next,null,1,since,now) ||
+            home.Accepts(next,"Harness.exe",3,since,now) || home.Accepts(next,"Harness.exe",1,since,now+300001) ||
+            next.Matches(old,since,now))
+            throw new Exception("Login grant did not distinguish the app, user session, freshness and prior conversation");
+        Wire.Hello[] deny=[next with { Clipboard=true },next with { Desktop="other" }, next with { Session=6 },
+            next with { RequestedAt=0 },next with { RequestedAt=since },next with { RequestedAt=now+1 },
+            next with { CheckOnly=true },next with { HarnessPid=0 }, next with { Conversation=null }];
+        if (deny.Any(h=>home.Accepts(h,"Harness.exe",1,since,now))) throw new Exception("Unexpected login reuse");
+        var request=new Request("next","open",NextOwner:"second",Conversation:next.Conversation,HarnessPid:604,
+            UserAt:next.RequestedAt,DesktopRequest:true);
+        if (!CanReassign(request,604,since,now) || CanReassign(request,320,since,now) ||
+            CanReassign(request with { DesktopRequest=false },604,since,now) || CanReassign(request,604,now,now))
+            throw new Exception("Window assignment accepted stale or mismatched intent");
     }
     static void VerifyReconnect(Action<Action> block)
     {
@@ -303,13 +337,22 @@ internal sealed partial class DeskWindow
     static void VerifyLaunch(Shot shot, Action<Action> block)
     {
         const string url="https://example.org/start?a=1&b=2";
-        var options=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",3,@"C:\Local Data",url);
-        var manual=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",2,@"C:\Local Data",null);
+        var login=new SystemDesk.Login(3,12345);
+        if(!login.IsCurrentChild(1,1,3,login) || login.IsCurrentChild(3,3,3,login) ||
+            login.IsCurrentChild(1,1,4,login) || login.IsCurrentChild(1,2,3,login) ||
+            login.IsCurrentChild(1,1,3,new(3,12346)) || login.IsCurrentChild(1,1,3,default))
+            throw new Exception("Stale or unrelated login");
+        var options=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",login,@"C:\Local Data",url);
+        var manual=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",new(2,12345),@"C:\Local Data",null);
+        var recycled=Browser.Options(@"C:\Program Files\Microsoft\Edge\Application\msedge.exe",new(3,12346),@"C:\Local Data",url);
+        if(options.ArgumentList[0]==recycled.ArgumentList[0])throw new Exception("Recycled desktop reused browser state");
+        block(()=>Browser.Profile(@"C:\Local Data","Edge",default));
+        block(()=>Browser.Profile(@"C:\Local Data","..",login));
         if (manual.ArgumentList.Last() != "edge://newtab/" || !manual.ArgumentList.Contains("--new-window") ||
-            !manual.ArgumentList.Contains(@"--user-data-dir=C:\Local Data\AivdDesk\Browsers\Edge\Session-2"))
+            !manual.ArgumentList.Contains(@"--user-data-dir=C:\Local Data\AivdDesk\Browsers\Edge\Login-2-0000000000003039"))
             throw new Exception("Manual Edge launch missing new tab or child profile");
         if (options.UseShellExecute || !options.ArgumentList.Contains("--new-window") || options.ArgumentList.Last()!=url ||
-            !options.ArgumentList.Contains(@"--user-data-dir=C:\Local Data\AivdDesk\Browsers\Edge\Session-3"))
+            !options.ArgumentList.Contains(@"--user-data-dir=C:\Local Data\AivdDesk\Browsers\Edge\Login-3-0000000000003039"))
             throw new Exception("Browser data or window mode not isolated");
         new Request("web","launch",App:"edge",Url:url).Validate(shot);
         foreach (var bad in new[] {"file:///C:/example","javascript:void(0)","https://name@host/","--new-window","http://","https://host/\r\n"})
@@ -329,6 +372,16 @@ internal sealed partial class DeskWindow
         if (CompareLaunch(launch,previous,after) is not {State:"newWindow",Window:1,Active:true} ||
             CompareLaunch(launch,previous,previous)?.State!="existingOnly" || CompareLaunch(launch,previous,shot)?.State!="unconfirmed")
             throw new Exception("Incorrect launch feedback");
+        var paint=new Request("paint","launch",App:"paint");
+        paint.Validate(previous);
+        foreach(var process in new[] { "mspaint", "Paint" })
+        {
+            var shown=shot with { Windows=[new DeskApp(1,process,"Untitled",Rectangle.Empty,true){Ref="paint-window"}] };
+            if (CompareLaunch(paint,previous,shown) is not {State:"newWindow",Active:true} ||
+                CompareLaunch(paint,shown,shown)?.State!="existingOnly" ||
+                CompareLaunch(paint,previous,after)?.State!="unconfirmed")
+                throw new Exception("Paint launch must be checked against the child window list");
+        }
     }
     static void VerifyFrames(Action<Action> block)
     {

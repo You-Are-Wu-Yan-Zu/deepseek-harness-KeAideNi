@@ -9,7 +9,7 @@ internal sealed record Request(string Id, string Op, string? Frame = null, int X
     string? Mode = null, int TargetWindow = 0, string? Detail = null, string? Url = null,
     string? FindApp = null, int AppId = 0, int DelayMs = 0, int Control = 0, string? Until = null,
     int TimeoutMs = 0, string? Layout = null, string? Read = null, string? Conversation = null, bool DesktopRequest = false,
-    int HarnessPid = 0, string? DecimalColumns = null)
+    int HarnessPid = 0, string? DecimalColumns = null, string? NextOwner = null)
 {
     public bool SavesFile => Op is "save_text" or "save_office";
     public bool Pointer => Op is "click" or "scroll" or "move" or "drag" or "zoom";

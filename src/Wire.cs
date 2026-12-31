@@ -10,23 +10,73 @@ internal static class Wire
 {
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
-    public static string Name(int child) => "AivdDesk.local.v7." + child;
+    public static string Name(int child) => "AivdDesk.local.v8." + child;
     public record Hello(int Session, bool CheckOnly, string Owner, string? Task, string Desktop, bool Clipboard,
         string? Conversation, long RequestedAt, int HarnessPid)
     {
         public bool MayRemember => !CheckOnly && HarnessPid>0 && Guid.TryParseExact(Conversation,"D",out var key) && key!=Guid.Empty;
+        public bool Fresh(long since, long now) => MayRemember && RequestedAt > since &&
+            RequestedAt <= now && now - RequestedAt <= 300000;
+        public bool SameDesktop(Hello previous, long since, long now) =>
+            Fresh(since,now) && previous.MayRemember && RequestedAt > previous.RequestedAt &&
+            Session == previous.Session && Desktop == previous.Desktop && Clipboard == previous.Clipboard;
         public bool Matches(Hello previous, long since, long now) =>
-            MayRemember && previous.MayRemember && Conversation == previous.Conversation && Owner == previous.Owner &&
-            Session == previous.Session && HarnessPid == previous.HarnessPid && Desktop == previous.Desktop && Clipboard == previous.Clipboard &&
-            RequestedAt > since && RequestedAt > previous.RequestedAt && RequestedAt <= now && now - RequestedAt <= 300000;
+            SameDesktop(previous,since,now) && Conversation == previous.Conversation &&
+            Owner == previous.Owner && HarnessPid == previous.HarnessPid;
     }
-    public static void Verify(PipeStream pipe, int expectedSession)
+    public static int Verify(PipeStream pipe, int expectedSession)
     {
         int pid;
         bool ok = pipe is NamedPipeServerStream ? GetNamedPipeClientProcessId(pipe.SafePipeHandle, out pid) : GetNamedPipeServerProcessId(pipe.SafePipeHandle, out pid);
         if (!ok || pid <= 0 || expectedSession <= 0 || expectedSession == SystemDesk.Here) throw new IOException("无法确认对端会话。");
         using var p = Process.GetProcessById(pid);
         if (p.HasExited || p.SessionId != expectedSession || !String.Equals(p.MainModule?.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)) throw new IOException($"请在自己的 Windows 子会话内启动同一位置的「{Program.DisplayName}」。");
+        return pid;
+    }
+    // Only the desktop build that actually started the local window can
+    // opt into login-scoped sharing. Do not trust a PID supplied in a message.
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct ProcessEntry
+    {
+        public uint Size, Usage, Id;
+        public nuint Heap;
+        public uint Module, Threads, Parent;
+        public int Priority;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)] public string Name;
+    }
+    [DllImport("kernel32.dll")] static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint id);
+    [DllImport("kernel32.dll")] static extern bool Process32FirstW(SafeFileHandle handle, ref ProcessEntry entry);
+    [DllImport("kernel32.dll")] static extern bool Process32NextW(SafeFileHandle handle, ref ProcessEntry entry);
+    internal static int ParentOf(int pid)
+    {
+        using var snapshot=CreateToolhelp32Snapshot(2,0);
+        var entry=new ProcessEntry { Size=(uint)Marshal.SizeOf<ProcessEntry>() };
+        if (!snapshot.IsInvalid && Process32FirstW(snapshot,ref entry))
+            do { if (entry.Id==pid) return (int)entry.Parent; } while (Process32NextW(snapshot,ref entry));
+        return 0;
+    }
+    internal static string? HarnessPath(int windowPid, Hello hello)
+    {
+        if (!hello.MayRemember || ParentOf(windowPid)!=hello.HarnessPid) return null;
+        try
+        {
+            using var app=Process.GetProcessById(hello.HarnessPid);
+            using var window=Process.GetProcessById(windowPid);
+            var path=app.MainModule?.FileName;
+            if (app.SessionId==SystemDesk.ConsoleId && window.SessionId==app.SessionId &&
+                app.StartTime<=window.StartTime && !app.HasExited && !window.HasExited &&
+                string.Equals(Path.GetFileName(path),"DeepSeek Harness.exe",StringComparison.OrdinalIgnoreCase))
+                return path;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        return null;
+    }
+    internal sealed record LoginGrant(Hello Initial, string Harness, int ConsoleId)
+    {
+        public bool Accepts(Hello next, string? app, int console, long since, long now) =>
+            ConsoleId>0 && ConsoleId==console && next.SameDesktop(Initial,since,now) &&
+            string.Equals(app,Harness,StringComparison.OrdinalIgnoreCase);
     }
     public static async Task Send<T>(PipeStream stream, T value, CancellationToken ct)
     {
@@ -44,10 +94,11 @@ internal static class Wire
         return JsonSerializer.Deserialize<T>(data, Program.Json) ?? throw new IOException("无效消息。");
     }
     public record Reply(string Id, string? Error = null, Shot? Image = null, bool SharedDesktop = false, bool Ready = false,
-        bool Remembered = false, bool Reused = false);
+        bool Remembered = false, bool Reused = false, bool LoginSharing = false);
 }
-internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sharedDesktop, bool remember, bool reused) : IDisposable
+internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sharedDesktop, bool remember, bool reused, bool loginSharing) : IDisposable
 {
+    public bool LoginSharing => loginSharing;
     public bool Remembered => remember;
     public bool Reused => reused;
     readonly SemaphoreSlim io = new(1, 1);
@@ -69,7 +120,7 @@ internal sealed class SharedChild(int id, NamedPipeServerStream channel, bool sh
             var response = await Wire.Get<Wire.Reply>(p, ct);
             if (response.Id != "consent") throw new IOException("对端没有确认共享。");
             SystemDesk.Check(id);
-            return new SharedChild(id, p, response.SharedDesktop, response.Remembered, response.Reused);
+            return new SharedChild(id, p, response.SharedDesktop, response.Remembered, response.Reused, response.LoginSharing);
         }
         catch { p.Dispose(); throw; }
     }

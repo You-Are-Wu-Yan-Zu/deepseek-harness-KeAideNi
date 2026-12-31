@@ -10,11 +10,12 @@ internal sealed partial class ChildShare : Form
 {
     readonly CancellationTokenSource closing = new();
     readonly Label notice = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Text = "正在确认本机协作窗口…", ForeColor = Color.White };
-    readonly Button end = new() { Text = "停止共享", Width = 88, FlatStyle = FlatStyle.Flat, Dock = DockStyle.Right, BackColor = PaintKit.Red, ForeColor = Color.White };
+    readonly Button end = PaintKit.Style(new Button { Text = "停止共享", Width = 88, Dock = DockStyle.Right }, PaintKit.Red);
     static NamedPipeClientStream NewChannel() =>
         new(".", Wire.Name(SystemDesk.Here), PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
     NamedPipeClientStream channel = NewChannel();
     Wire.Hello? remembered;
+    Wire.LoginGrant? login;
     long parkedAt;
     readonly Dictionary<string, (Shot shot, long when)> images = new();
     readonly Dictionary<string,byte[]> savedFiles = new(StringComparer.OrdinalIgnoreCase);
@@ -38,23 +39,29 @@ internal sealed partial class ChildShare : Form
         if (!consent || closing.IsCancellationRequested || SystemDesk.Here == SystemDesk.ConsoleId || !SystemDesk.Active(SystemDesk.Here) || !SystemDesk.Active(SystemDesk.ConsoleId)) throw new IOException("共享连接已失效。");
         Wire.Verify(channel, SystemDesk.ConsoleId);
     }
-    async Task<bool> Confirm(string message, Wire.Hello hello)
+    async Task<bool> Confirm(string message, Wire.Hello hello, string? app)
     {
         using var dialog = new Form
         {
             Text = Program.DisplayName, Font = PaintKit.Font(15), BackColor = PaintKit.Fog, ForeColor = PaintKit.Ink,
             StartPosition = FormStartPosition.CenterScreen, ShowInTaskbar = false, MinimizeBox = false,
             MaximizeBox = false, FormBorderStyle = FormBorderStyle.FixedDialog, AutoScaleMode = AutoScaleMode.Dpi,
-            AutoScaleDimensions = new SizeF(96,96), ClientSize = new Size(514,415)
+            AutoScaleDimensions = new SizeF(96,96), ClientSize = new Size(574,433)
         };
         var text = new TextBox { Text = message.ReplaceLineEndings(), BorderStyle = BorderStyle.None, BackColor = PaintKit.Fog,
-            ReadOnly = true, Multiline = true, TabStop = false, ScrollBars = ScrollBars.Vertical, Bounds = new(22,20,475,327) };
-        var no = new Button { Text = "否", DialogResult = DialogResult.No, Bounds = new(301,360,90,35), TabIndex = 0 };
-        var yes = new Button { Text = "是", DialogResult = DialogResult.Yes, Bounds = new(401,360,90,35), TabIndex = 1 };
+            ReadOnly = true, Multiline = true, TabStop = false, ScrollBars = ScrollBars.Vertical, Bounds = new(22,18,534,342) };
+        var no = new Button { Text = "否", DialogResult = DialogResult.No, Bounds = new(478,376,74,36), TabIndex = 0 };
+        var yes = new Button { Text = "是", DialogResult = DialogResult.Yes, Bounds = new(360,376,108,36), TabIndex = 1 };
         var remember = new Button { Text = "记住此对话", DialogResult = DialogResult.Retry,
-            Bounds = new(21,360,210,35), Visible = hello.MayRemember, TabIndex = 2 };
+            Bounds = new(222,376,128,36), Visible = hello.MayRemember, TabIndex = 2 };
+        var untilLogout = new Button { Text = "本次登录免再点", DialogResult = DialogResult.Ignore,
+            Bounds = new(22,376,190,36), Visible = app!=null, TabIndex = 3 };
         if (hello.MayRemember) yes.Text = "仅此窗口";
-        dialog.Controls.AddRange([no,yes,remember,text]);
+        PaintKit.Style(no, PaintKit.Red);
+        PaintKit.Style(yes, PaintKit.Blue);
+        PaintKit.Style(remember, PaintKit.Blue);
+        PaintKit.Style(untilLogout, PaintKit.Blue);
+        dialog.Controls.AddRange([no,yes,remember,untilLogout,text]);
         dialog.CancelButton = no; dialog.AcceptButton = no;
         using var pending = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
         // There is no host traffic before consent. Closing the listener on
@@ -72,6 +79,13 @@ internal sealed partial class ChildShare : Form
         var answer = dialog.ShowDialog(this);
         pending.Cancel();
         if (watching == null || !await watching || closing.IsCancellationRequested) return false;
+        if (answer == DialogResult.Ignore && app!=null)
+        {
+            if (!string.Equals(app,Wire.HarnessPath(Wire.Verify(channel,SystemDesk.ConsoleId),hello),StringComparison.OrdinalIgnoreCase)) return false;
+            remembered=hello with { Task=null };
+            login=new(remembered,app,SystemDesk.ConsoleId);
+            return true;
+        }
         if (answer == DialogResult.Retry && hello.MayRemember) { remembered=hello with { Task=null }; return true; }
         return answer == DialogResult.Yes;
     }
@@ -86,7 +100,7 @@ internal sealed partial class ChildShare : Form
                 channel.Dispose();
                 images.Clear(); savedFiles.Clear(); lastObservation=null;
                 if (remembered==null || parkedAt==0 || closing.IsCancellationRequested) break;
-                notice.Text="已交还 · 等待原对话的新任务";
+                notice.Text=login==null ? "已交还 · 等待原对话的新任务" : "待机 · 等待本机 Harness 新任务";
                 channel=NewChannel();
             } while (!closing.IsCancellationRequested);
         }
@@ -94,7 +108,7 @@ internal sealed partial class ChildShare : Form
         {
             Trace(ex.GetType().Name, ex.HResult); notice.Text = "已断开";
             if (parkedAt==0 && (!consent || ex is not EndOfStreamException))
-                MessageBox.Show(this, "共享已停止。请从 DeepSeek Harness 的对话发起虚拟桌面任务。\n" + ex.Message, Program.DisplayName);
+                PaintKit.Notice("共享已停止。请从 DeepSeek Harness 的对话发起虚拟桌面任务。\n" + ex.Message, this);
         }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
@@ -108,13 +122,15 @@ internal sealed partial class ChildShare : Form
         {
             // This process is only a lifetime bound. It cannot grant access.
             // The fresh message and matching opt-in are verified separately.
-            using var owner=Process.GetProcessById(remembered!.HarnessPid);
-            if (owner.SessionId!=SystemDesk.ConsoleId) { remembered=null; return; }
+            using var owner=login==null ? Process.GetProcessById(remembered!.HarnessPid) : null;
+            int console=login?.ConsoleId ?? owner!.SessionId;
+            if (console!=SystemDesk.ConsoleId) { remembered=null; return; }
             long expires=Environment.TickCount64+30*60*1000;
             while (true)
             {
-                await Task.Delay(1100,closing.Token);
-                if (owner.HasExited || Environment.TickCount64>=expires || owner.SessionId!=SystemDesk.ConsoleId)
+                await Task.Delay(850,closing.Token);
+                if (console!=SystemDesk.ConsoleId ||
+                    (owner!=null && (owner.HasExited || Environment.TickCount64>=expires)))
                 {
                     remembered=null;
                     return;
@@ -126,7 +142,7 @@ internal sealed partial class ChildShare : Form
             closing.Token.ThrowIfCancellationRequested();
         }
         else await channel.ConnectAsync(15000, closing.Token);
-        Trace("pipeConnected"); Wire.Verify(channel, SystemDesk.ConsoleId);
+        Trace("pipeConnected"); int windowPid=Wire.Verify(channel, SystemDesk.ConsoleId);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
         timeout.CancelAfter(5000);
         var hello = await Wire.Get<Wire.Hello>(channel, timeout.Token);
@@ -137,17 +153,24 @@ internal sealed partial class ChildShare : Form
             $"DeepSeek Harness 对话 …{hello.Owner}\n当前任务：{hello.Task ?? "本机桌面操作"}\n\n由此对话直接操作应用和文件，无需逐步批准。子桌面截图、窗口标题、可见控件及选中文字可能发给模型。";
         string files = shared ? "两个桌面共用同一份桌面文件。" : "两个桌面目录不同，未启用共用文件。";
         if (hello.Clipboard) files += "\n已请求共用剪贴板，子桌面应用可能粘贴主桌面内容。";
-        bool reused = parkedAt!=0 && remembered!=null &&
-            hello.Matches(remembered,parkedAt,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        // The local button is an explicit user choice. The wording of the
+        // first task must not hide it. Automatic reuse still needs Fresh().
+        string? app=shared ? Wire.HarnessPath(windowPid,hello) : null;
+        bool reused = parkedAt!=0 && remembered!=null && (login!=null
+            ? login.Accepts(hello,app,SystemDesk.ConsoleId,parkedAt,now)
+            : hello.Matches(remembered,parkedAt,now));
         parkedAt=0; remembered=null;
         if (reused) remembered=hello with { Task=null };
         else
         {
+            login=null;
             WindowState=FormWindowState.Normal; TopMost=true;
             string hint=hello.MayRemember
-                ? "记住后，交还再关窗，30 分钟内原对话的新虚拟桌面任务可直接接手。停止共享或退出 Harness 即失效。"
+                ? "记住此对话：交还后关窗，30 分钟内原对话可复用。"
                 : "关闭窗口结束共享。";
-            if (!await Confirm($"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n点击、滚动或按键可接管，原对话说“继续”恢复。\n{hint}\n\n允许 DeepSeek Harness 接手子桌面？",hello)) return;
+            if (app!=null) hint+="\n本次登录免再点：交还后，换对话、重开窗口或重启 Harness，你新发的虚拟桌面任务可直接操作。点「停止共享」或注销子桌面即失效。";
+            if (!await Confirm($"仅共享本机子桌面 {SystemDesk.Here}。\n\n{help}\n\n{files}\n点击、滚动或按键可接管，原对话说“继续”恢复。\n\n{hint}\n\n允许 DeepSeek Harness 接手子桌面？",hello,app)) return;
         }
         using var watcher = shared ? new DesktopFiles() : null;
         consent = true; Bound(); Trace("shared"); notice.Text = "DeepSeek Harness · 已连接";
@@ -163,7 +186,7 @@ internal sealed partial class ChildShare : Form
             testWindow.Show(); await Task.Delay(350, closing.Token);
         }
         await Wire.Send(channel, new Wire.Reply("consent", SharedDesktop: shared,
-            Remembered: remembered!=null, Reused: reused), closing.Token);
+            Remembered: remembered!=null, Reused: reused, LoginSharing: login!=null), closing.Token);
         while (!closing.Token.IsCancellationRequested)
         {
             var r = await Wire.Get<Request>(channel, closing.Token, 256 * 1024); Bound();

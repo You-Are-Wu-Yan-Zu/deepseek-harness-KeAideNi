@@ -20,8 +20,8 @@ internal sealed partial class DeskWindow
         ForeColor = Color.White, Width = 296, Height = 32, Margin = new Padding(2),
         Font = PaintKit.Font(14), TextAlign = ContentAlignment.MiddleCenter, Visible = false
     };
-    readonly Button preview = Btn("小窗", Ink, 54), shrink = Btn("─", Ink, 36), expand = Btn("□", Ink, 36),
-        resize = Btn("↘", Ink, 36), exit = Btn("×", Ink, 36);
+    readonly Button preview = Btn("小窗", Blue, 54), shrink = Btn("─", Blue, 36), expand = Btn("□", Blue, 36),
+        resize = Btn("↘", Blue, 36), exit = Btn("×", Red, 36);
     readonly ToolTip hints = new();
     readonly System.Windows.Forms.Timer toolbarTimer = new() { Interval = 90 };
     long hoverSince, hideAfter;
@@ -30,11 +30,8 @@ internal sealed partial class DeskWindow
     [DllImport("user32.dll")] static extern nint SendMessageW(nint hwnd, uint msg, nint wParam, nint lParam);
     static Button Btn(string text, Color bg, int width)
     {
-        var b = new Button { Text = text, Width = width, Height = 32, Margin = new Padding(2),
-            BackColor = bg, ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
-            Font = PaintKit.Font(14, true), UseMnemonic = false, TabStop = false };
-        b.FlatAppearance.BorderSize = 0;
-        return b;
+        return PaintKit.Style(new Button { Text = text, Width = width, Height = 32, Margin = new Padding(2),
+            Font = PaintKit.Font(14, true), UseMnemonic = false, TabStop = false }, bg);
     }
     void SetUpToolbar()
     {
@@ -52,7 +49,6 @@ internal sealed partial class DeskWindow
         hints.SetToolTip(expand, expand.AccessibleName = "最大化 / 还原");
         hints.SetToolTip(resize, resize.AccessibleName = "拖动调整窗口大小");
         hints.SetToolTip(exit, exit.AccessibleName = "关闭窗口");
-        exit.FlatAppearance.MouseOverBackColor = Red;
         resize.Cursor = Cursors.SizeNWSE;
         shrink.Click += (_, _) => WindowState = FormWindowState.Minimized;
         expand.Click += (_, _) => ToggleMaximize();

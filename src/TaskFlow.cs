@@ -12,7 +12,7 @@ internal sealed partial class DeskWindow
     int sentCount;
     string? openedDocument;
     readonly Dictionary<string,byte[]> taskFiles = new(StringComparer.OrdinalIgnoreCase);
-    readonly string[] launchableApps = ChildShare.LaunchNames.Where(app => File.Exists(ChildShare.ProgramFile(app))).ToArray();
+    readonly string[] launchableApps = ChildShare.LaunchNames.Where(ChildShare.CanLaunch).ToArray();
     void RefreshIdle() => expiry = Environment.TickCount64 + 20 * 60 * 1000;
     void StartControl()
     {
@@ -22,6 +22,10 @@ internal sealed partial class DeskWindow
         if (desk.Reused && !inPreview) ShowToolbar();
     }
     bool NewMessage(Request r) => r.UserAt > stoppedAt && r.UserAt <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    internal static bool CanReassign(Request r, int pid, long since, long now) =>
+        !string.IsNullOrEmpty(r.NextOwner) && Regex.IsMatch(r.NextOwner,@"\A[a-zA-Z0-9_-]{1,8}\z") &&
+        r.DesktopRequest && pid>0 && r.HarnessPid==pid && r.UserAt>since && r.UserAt<=now && now-r.UserAt<=300000 &&
+        Guid.TryParseExact(r.Conversation,"D",out var next) && next!=Guid.Empty;
     void PauseTask()
     {
         if (!taskOpen) return;
@@ -49,15 +53,21 @@ internal sealed partial class DeskWindow
         var text = request.Task;
         if (text != null && (string.IsNullOrWhiteSpace(text) || text.Length > 160 || Regex.IsMatch(text, @"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]")))
             throw new InvalidOperationException("请用一句话概括本次任务。");
+        bool transfer=request.NextOwner!=null;
+        if (transfer && (liveCheck || quitting || taskOpen || pairing || cancellingTask || connectionFailed ||
+            gate.State!="human" || desk?.LoginSharing!=true ||
+            !CanReassign(request,harnessPid,stoppedAt,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())))
+            throw new InvalidOperationException("只有交还后，才能接受另一对话中新发的虚拟桌面任务。");
         if (taskOpen)
         {
             if (desk == null && childId > 0 && !pairing && gate.State == "waiting") Pair(childId);
             return;
         }
         if (busy || gate.State == "agent") throw new InvalidOperationException("请先结束原任务，再请求新的操作。");
-        if (desk != null && (!NewMessage(request) || (!liveCheck && (!request.DesktopRequest ||
+        if (!transfer && desk != null && (!NewMessage(request) || (!liveCheck && (!request.DesktopRequest ||
             conversation == null || request.Conversation != conversation))))
             throw new InvalidOperationException("任务已交还。请等待用户在原对话发出新的“虚拟桌面：任务”。");
+        if (transfer) tag=request.NextOwner;
         conversation = !liveCheck && Guid.TryParseExact(request.Conversation,"D",out _) ? request.Conversation : null;
         harnessPid = conversation == null ? 0 : request.HarnessPid;
         requestedAt = !liveCheck && request.DesktopRequest && NewMessage(request) ? request.UserAt : 0;
@@ -73,7 +83,8 @@ internal sealed partial class DeskWindow
         taskFiles.Clear(); openedDocument=null;
         taskOpen = false; goal = null;
         if (desk == null) pairing = false;
-        Change(desk != null ? "human" : "waiting", $"本次任务已交还，共执行 {sentCount} 步。下一项任务可在同一对话中开始。");
+        Change(desk != null ? "human" : "waiting", $"本次任务已交还，共执行 {sentCount} 步。" +
+            (desk?.LoginSharing==true ? "本次登录内可在新对话发虚拟桌面任务。" : "下一项任务可在同一对话中开始。"));
     }
     async Task<object> FinishChecked()
     {
@@ -168,6 +179,7 @@ internal sealed partial class DeskWindow
             _ => Path.GetFileNameWithoutExtension(ChildShare.ProgramFile(request.App!))
         };
         var matches=after.Windows.Where(w=>string.Equals(w.App,exe,StringComparison.OrdinalIgnoreCase) ||
+            (request.App=="paint" && string.Equals(w.App,"Paint",StringComparison.OrdinalIgnoreCase)) ||
             (request.App=="calculator" && w.App.ToLowerInvariant() is "calculator" or "calc")).ToArray();
         var added=matches.Where(w=>w.Ref.Length>0 && !before.Windows.Any(b=>b.Ref==w.Ref)).OrderByDescending(w=>w.Active).FirstOrDefault();
         var match=added ?? matches.FirstOrDefault(w=>w.Active) ?? matches.FirstOrDefault();

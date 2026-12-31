@@ -11,7 +11,7 @@ internal sealed partial class DeskWindow
         if (quitting || opening || pairing || desk != null) return;
         opening = true;
         var old = windows; windows = null; old?.Dispose();
-        childId = -1; connectionFailed = false; disconnect = null; failureText = null;
+        childId = -1; shownLogin=default; connectionFailed = false; disconnect = null; failureText = null;
         try
         {
             if (SystemDesk.Here != SystemDesk.ConsoleId || !SystemDesk.OnDefaultDesktop)
@@ -43,7 +43,7 @@ internal sealed partial class DeskWindow
             w.LoggedOn += n =>
             {
                 if (windows != w || connectionFailed || quitting) return;
-                childId = n; note = $"本机子会话 {n} 已连接。";
+                childId = n; shownLogin=SystemDesk.ReadLogin(n); note = $"本机子会话 {n} 已连接。";
                 if (tag != null && taskOpen && gate.State == "waiting") Pair(n); else UpdateControls();
             };
             view = ViewOptions.Load().ForDisplay(Screen.FromControl(this).WorkingArea.Size);
@@ -66,7 +66,7 @@ internal sealed partial class DeskWindow
         if (quitting || pairing || !taskOpen || gate.State != "waiting" || tag == null || desk != null || connectionFailed || id != childId) return;
         var ct = life.Token; pairing = true;
         pairingSince=Environment.TickCount64; showPairHint=false;
-        note = $"首次使用请在子桌面双击「{Program.DisplayName}」选择共享方式。";
+        note = $"正在等待本机协作。首次使用或已停止共享，请在子桌面双击「{Program.DisplayName}」。";
         UpdateControls();
         try
         {
@@ -137,13 +137,14 @@ internal sealed partial class DeskWindow
         actions = desk?.Actions ?? [],
         launchableApps = desk != null && gate.State == "agent" && !liveCheck ? launchableApps : [],
         pairing, taskOpen, desktopFiles = desk?.FilesStatus, fileChecks, remembered = desk?.Remembered ?? false,
-        reused = desk?.Reused ?? false,
+        reused = desk?.Reused ?? false, loginSharing = desk?.LoginSharing ?? false,
+        availableSince = desk?.LoginSharing==true && !taskOpen && gate.State=="human" ? stoppedAt : 0,
         task = goal, continuous = gate.State == "agent", step = sentCount,
         live = liveCheck ? new { milestones, failed = connectionFailed, detail = note } : null,
         next = gate.State switch
         {
             "agent" => "请调用 desk_observe。每次操作后重新观察。",
-            "human" => taskOpen ? "等待本人说继续。" : "已交还用户。下一项任务使用 desk_open。",
+            "human" => taskOpen ? "等待本人说继续。" : "已交还用户。收到新的虚拟桌面任务后使用 desk_open。",
             _ when connectionFailed => failureText + (taskOpen ? " 任务已保留，重连后需本人重新确认共享。" : "") +
                 (gate.State == "paused" ? " 已暂停，重连后请等本人说“继续”。" : ""),
             "paused" => note + " 等待本人在原对话说“继续”后调用 desk_resume。不要截图或重复操作。",
@@ -153,7 +154,8 @@ internal sealed partial class DeskWindow
     };
     async Task<object> Execute(Request r)
     {
-        if (parking && r.Op!="stop") throw new InvalidOperationException("窗口正在关闭，请稍后重新打开。");
+        if ((choosingClose || resetting || parking) && r.Op!="status" && !(parking && r.Op=="stop"))
+            throw new InvalidOperationException("窗口正在关闭，请稍后重新打开。");
         CheckTime();
         if (r.Op == "cancel_task") return await CancelTask();
         if (cancellingTask && r.Op is not ("pause" or "status" or "stop"))
@@ -237,7 +239,17 @@ internal sealed partial class DeskWindow
             }
         }
         catch (Exception) { }
-        finally { if (!quitting) Halt(); }
+        finally
+        {
+            // A clean Harness shutdown after handback ends the window, not
+            // the user's opt-in for the lifetime of this Windows desktop.
+            hostEnded=true;
+            if (!quitting && !parking && !choosingClose && !resetting)
+            {
+                if (!taskOpen && gate.State=="human" && desk is { LoginSharing:true }) Close();
+                else Halt();
+            }
+        }
     }
     async Task Answer(Request r)
     {

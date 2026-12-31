@@ -55,7 +55,7 @@ internal sealed record ViewOptions(int Width, int Height, bool Clipboard)
 
 internal sealed partial class DeskWindow
 {
-    readonly Button settings = Btn("设置", Ink, 60);
+    readonly Button settings = Btn("设置", Blue, 60);
     ViewOptions view;
     void ConfigureView()
     {
@@ -77,9 +77,9 @@ internal sealed partial class DeskWindow
         var clipboard = new CheckBox { Text = "允许主桌面和子桌面共用剪贴板", Checked = saved.Clipboard, Bounds = new(24,102,409,30) };
         var hint = new Label { ForeColor = Muted, Bounds = new(24,139,410,95),
             Text = "启用后，两边的应用都可能粘贴你复制的内容。是否生效取决于 Windows 策略。\r\n\r\n设置保存在本机，关闭窗口并重新连接后生效。" };
-        var cancel = Btn("取消", Muted, 78);
+        var cancel = Btn("取消", Red, 78);
         cancel.Location = new(257,247); cancel.DialogResult = DialogResult.Cancel;
-        var save = Btn("保存", Mint, 84);
+        var save = Btn("保存", Blue, 84);
         save.Location = new(348,247); save.DialogResult = DialogResult.OK;
         dialog.Controls.AddRange([title, sizes, clipboard, hint, cancel, save]);
         dialog.CancelButton = cancel;
@@ -88,7 +88,7 @@ internal sealed partial class DeskWindow
         try { new ViewOptions(selected.Width, selected.Height, clipboard.Checked) { FitScreen = sizes.SelectedIndex == 0 }.Save(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            MessageBox.Show(this, "设置未保存。请检查本机用户目录的写入权限。", Program.DisplayName);
+            PaintKit.Notice("设置未保存。请检查本机用户目录的写入权限。", this);
         }
     }
 }
